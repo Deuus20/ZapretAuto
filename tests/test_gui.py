@@ -1208,7 +1208,7 @@ def test_gui_chips_and_switch_rows(tmp_path, monkeypatch):
         assert w.cb["autostart"].isChecked() != before and settings.load_settings()["autostart"] != before
         w.set_advanced(False, save=False)
         lists_i = w.tab_lists
-        assert w.tabs.rail.buttons[lists_i].isHidden()                   # Lists only with «Дополнительно»
+        assert not w.tabs.rail.buttons[lists_i].isHidden()  # Lists всегда видны, не только в «Дополнительно»
     finally:
         _close(app, w)
 

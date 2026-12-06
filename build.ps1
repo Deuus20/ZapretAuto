@@ -3,10 +3,11 @@ if ($LASTEXITCODE -ne 0 -or -not $ver) { throw 'cannot read app.__version__' }
 # Build dist\ZapretAuto\ZapretAuto.exe (onedir, admin manifest), prune Qt, bundle vendor/, make installer
 $ErrorActionPreference = 'Continue'
 # own basetemp inside the repo: pytest's numbered dirs + "pytest-current" symlink in %TEMP% broke the run with
-# access denied at cleanup, and a %TEMP% copy left by an elevated run can't be deleted by a normal user at all
-$bt = Join-Path $PSScriptRoot 'build\pytest'
+# access denied at cleanup, and a %TEMP% copy left by an elevated run can't be deleted by a normal user at all.
+# $PID keeps a stale elevated build\pytest (admin ACL) from breaking the next normal build.
+$bt = Join-Path $PSScriptRoot ("build\pytest-" + $PID)
 Remove-Item $bt -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force (Split-Path $bt) | Out-Null  # в чистом клоне build/ ещё нет
+New-Item -ItemType Directory -Force $bt | Out-Null
 & .venv\Scripts\python -m pytest -q -p no:cacheprovider --basetemp $bt tests
 if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
 & .venv\Scripts\pyinstaller --noconfirm --clean --windowed --uac-admin --icon assets\icon.ico --collect-all curl_cffi --name ZapretAuto `
@@ -22,10 +23,9 @@ foreach ($p in 'translations', 'plugins\platforminputcontexts', 'plugins\platfor
   'plugins\imageformats\qicns.dll', 'plugins\imageformats\qtga.dll', 'plugins\imageformats\qwbmp.dll') {
   Remove-Item "$q\$p" -Recurse -Force -ErrorAction SilentlyContinue
 }
-# ship the latest zapret: an old copy here made every app update reinstall it and download the new one again
+# vendor 1.10.4 зафиксирован: Flowseal 2.x - отдельный движок, ставится из приложения и не заменяет vendor
 $env:PYTHONIOENCODING = 'utf-8'
-& .venv\Scripts\python -c "from app import updater; updater.update()"
-if ($LASTEXITCODE -ne 0) { Write-Warning 'zapret update check failed: bundling vendor as is' }
+& .venv\Scripts\python -c "from app import updater; print('vendor zapret:', updater.current_version())"
 # манифест целостности: приложение сверяет с ним bin/winws.exe и драйвер при каждом старте
 & .venv\Scripts\python -c "from app import vendorcheck; print('manifest files:', vendorcheck.write_manifest())"
 Copy-Item vendor dist\ZapretAuto\vendor -Recurse -Force

@@ -6,6 +6,7 @@ import threading
 import time
 
 from . import paths
+from .engine import STRATEGY_KEYS as ENGINE_KEYS
 
 _lock = threading.RLock()
 _cache: tuple[float, dict] | None = None
@@ -13,7 +14,6 @@ _cache: tuple[float, dict] | None = None
 # the bypass, the app comes up with Windows, full settings are shown. main.py calls first_run() at start.
 FIRST_RUN = {"game_watch": True, "game_capture": True, "game_tcp": True, "game_udp": True, "autostart": True,
              "show_advanced": True, "engine": "zapret1"}
-ENGINE_KEYS = {"zapret1": "strategy_zapret1", "flowseal2": "strategy_flowseal2"}
 def _file():
     return paths.DATA / "settings.json"
 def load_settings(strict: bool = False) -> dict:

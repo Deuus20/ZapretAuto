@@ -1,5 +1,5 @@
 """Runner: какой winws считается своим и добивается при остановке."""
-from app import paths, runner
+from app import runner
 
 
 def test_same_file_compares_files_not_strings(tmp_path):
@@ -14,8 +14,30 @@ def test_same_file_compares_files_not_strings(tmp_path):
     assert not runner._same_file(str(exe), tmp_path / "missing.exe")  # файла нет: сравниваем строки
 
 
-def test_stray_winws_does_not_match_a_foreign_bin(tmp_path, monkeypatch):
-    """winws из другой папки не наш: остановка обхода не должна снимать чужой процесс."""
-    monkeypatch.setattr(paths, "BIN", tmp_path / "bin")
-    (tmp_path / "bin").mkdir()
-    assert runner._stray_winws() is False  # живых winws из нашей папки нет
+def test_kill_strays_only_matches_the_engine_exe(tmp_path, monkeypatch):
+    """winws из другой папки не наш: kill_strays снимает только exe выбранного движка."""
+    class Proc:
+        def __init__(self, name, exe, killed):
+            self.info = {"name": name}
+            self._exe = exe
+            self._killed = killed
+
+        def exe(self):
+            return str(self._exe)
+
+        def kill(self):
+            self._killed.append(self._exe)
+
+        def wait(self, timeout=None):
+            pass
+
+    ours = tmp_path / "winws2.exe"
+    ours.write_bytes(b"x")
+    foreign = tmp_path / "foreign" / "winws2.exe"
+    foreign.parent.mkdir()
+    foreign.write_bytes(b"x")
+    killed: list = []
+    procs = [Proc("winws2.exe", ours, killed), Proc("winws2.exe", foreign, killed)]
+    monkeypatch.setattr(runner.psutil, "process_iter", lambda fields: procs)
+    runner.kill_strays(ours)
+    assert killed == [ours]  # чужой exe не тронут

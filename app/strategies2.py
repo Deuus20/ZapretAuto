@@ -195,13 +195,3 @@ def load_all(log=None) -> list[Strategy2]:
                 logging.getLogger("zapretauto").warning(msg)
     _CACHE = (stamp, out)
     return list(out)
-
-
-def mix(name: str, picks: dict[str, Strategy2], base: Strategy2) -> Strategy2:
-    """Собрать комбинацию профилей для 2.0.0 (пока не используется подбором)."""
-    profiles = []
-    for p in base.profiles:
-        src = picks.get(p.group)
-        alt = next((q for q in src.profiles if q.group == p.group), None) if src else None
-        profiles.append(alt or p)
-    return Strategy2(name, base.wf_tcp, base.wf_udp, profiles)

@@ -643,9 +643,8 @@ class PagesMixin(WindowBase):
         self.chips.invalidate()
 
     def set_advanced(self, on: bool, save: bool = True):
-        """Show/hide expert settings and the raw lists editor."""
+        """Show/hide expert settings. Вкладка «Списки» видна всегда: это не экспертная настройка."""
         self.adv_box.setVisible(on)
-        self.tabs.setTabVisible(self.tab_lists, on)
         self.btn_adv.setText("Дополнительно ▾" if on else "Дополнительно ▸")
         if save:
             self.save(show_advanced=on)

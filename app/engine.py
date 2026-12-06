@@ -2,7 +2,6 @@
 
 Один движок работает одновременно. Старый живёт в vendor/zapret и не меняется, новый ставится
 отдельно в data/engines/flowseal2, поэтому вернуться на старый можно без переустановки."""
-from dataclasses import dataclass
 from pathlib import Path
 
 from . import paths
@@ -12,23 +11,7 @@ FLOWSEAL2 = "flowseal2"
 ENGINES = (ZAPRET1, FLOWSEAL2)
 
 TITLES = {ZAPRET1: "Flowseal 1.10.4", FLOWSEAL2: "Flowseal 2.0.0"}
-SHORT = {ZAPRET1: "1.10.4", FLOWSEAL2: "2.0.0"}
 STRATEGY_KEYS = {ZAPRET1: "strategy_zapret1", FLOWSEAL2: "strategy_flowseal2"}
-
-
-@dataclass(frozen=True)
-class EngineInfo:
-    id: str
-    title: str
-    exe: str
-
-    @property
-    def installed(self) -> bool:
-        return installed(self.id)
-
-    @property
-    def version(self) -> str:
-        return version(self.id)
 
 
 def normalize(engine: str | None) -> str:
@@ -38,11 +21,6 @@ def normalize(engine: str | None) -> str:
 
 def title(engine: str | None) -> str:
     return TITLES[normalize(engine)]
-
-
-def info(engine: str | None) -> EngineInfo:
-    engine = normalize(engine)
-    return EngineInfo(engine, TITLES[engine], "winws.exe" if engine == ZAPRET1 else "winws2.exe")
 
 
 def strategies_for(engine: str | None):
