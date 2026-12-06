@@ -41,8 +41,6 @@ class WindowBase(QWidget):
     _light: Any
     _menu: Any
     _net: Any
-    _net_remembered: Any
-    _new_net: Any
     _next_health: Any
     _next_update_check: Any
     _on_game_check: Any

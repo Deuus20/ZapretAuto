@@ -29,20 +29,28 @@ def _installed_dirs() -> list[Path]:
         return []
 
 
+def bundled() -> Path | None:
+    """2.x, поставленная вместе с программой: работает без первого скачивания."""
+    p = paths.VENDOR / "flowseal2"
+    return p if (p / "bin" / "winws2.exe").is_file() else None
+
+
+def _version_of(p: Path) -> str:
+    try:
+        return (p / "VERSION").read_text(encoding="utf-8").strip() or p.name
+    except OSError:
+        return p.name
+
+
 def root() -> Path | None:
-    """Установленная версия 2.0.0 (самая новая), или None."""
+    """Установленная версия 2.x: сначала data/engines (обновления), потом встроенная в vendor."""
     dirs = _installed_dirs()
-    return max(dirs, key=lambda p: _ver_key(p.name)) if dirs else None
+    return max(dirs, key=lambda p: _ver_key(p.name)) if dirs else bundled()
 
 
 def version() -> str:
     r = root()
-    if r is None:
-        return ""
-    try:
-        return (r / "VERSION").read_text(encoding="utf-8").strip() or r.name
-    except OSError:
-        return r.name
+    return _version_of(r) if r is not None else ""
 
 
 def installed() -> bool:
@@ -72,12 +80,12 @@ def _validate(root: Path) -> None:
 def install(log=print, tag: str | None = None) -> bool:
     """Скачать и поставить Flowseal 2.x. True, если версия уже стоит или установлена сейчас."""
     want = (tag or "").strip().lstrip("vV")
-    cur = root()
-    if want and cur is not None and cur.name == want:
-        return True
     rel_tag, url, digest = updater.latest_release()
     if not re.match(r"^2(\.\d+)+$", rel_tag.lstrip("vV")):
         raise RuntimeError(f"Flowseal {rel_tag} это не 2.x: новый движок не установлен")
+    cur = root()
+    if cur is not None and _version_of(cur) == rel_tag and (not want or _version_of(cur) == want):
+        return True
     dest = base() / rel_tag
     if (dest / "bin" / "winws2.exe").is_file():
         return True

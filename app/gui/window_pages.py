@@ -862,31 +862,21 @@ class PagesMixin(WindowBase):
             self.lbl_games.setText(text)
 
     def fill_isp(self):
-        """«Провайдер: X · в общей базе N отчётов», and whether most of them use the same combination."""
+        """«Провайдер: X»: только название, без общей базы стратегий."""
         if tester.vpn_active():
             self.lbl_isp.hide()
             return
         from app import sharedb
-        def work(log):
-            who = sharedb.isp()
-            return (who, sharedb.isp_entry(who[0], updater.current_version())) if who else None
-        def done(r):
-            if not r:
+
+        def done(who):
+            if not who:
                 self.lbl_isp.hide()
                 return
-            (asn, name), e = r
-            text = f"Провайдер: {name or asn}"
-            if e is None:  # the base is unreachable: say nothing about it
-                pass
-            elif e.get("reports"):
-                same = e.get("choice") == self.settings.get("strategy")
-                text += (f" · в общей базе отчётов: {e['reports']}"
-                         + (", у вас та же комбинация, что у большинства" if same else ""))
-            else:
-                text += " · в общей базе пока нет отчётов"
-            self.lbl_isp.setText(text)
+            asn, name = who
+            self.lbl_isp.setText(f"Провайдер: {name or asn}")
             self.lbl_isp.show()
-        self._run(work, done)
+
+        self._run(lambda log: sharedb.isp(), done)
 
     def _pick_summary(self):
         """What the pick achieved, in one line (log + tray), and the service chips from its final runs."""

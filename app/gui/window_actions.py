@@ -337,7 +337,8 @@ class ActionsMixin(WindowBase):
         was = self.runner.running or self._expect_running
         self._expect_running = False
         self.runner.stop()
-        self.save(engine=engine, **{enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice})
+        self.save(engine=engine, engine_choice_made=True,
+                  **{enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice})
         self.settings = tester.load_settings()
         self.engine = engine
         self.runner = enginemod.runner(engine)
@@ -464,11 +465,6 @@ class ActionsMixin(WindowBase):
             if all(core):
                 self._health_fails = 0
                 self._telegram_hint(res)
-                if not getattr(self, "_net_remembered", False) and self.engine == enginemod.ZAPRET1:
-                    self._net_remembered = True  # works here: remember it for this ISP (once per network)
-                    c = self.settings.get("strategy")
-                    if c:
-                        self._run(lambda log: tester.remember_network(c), lambda _: None)
                 return
             self._health_fails += 1
             bad = ", ".join(k for k, v in res.items() if not v)
@@ -482,12 +478,10 @@ class ActionsMixin(WindowBase):
                         self.notify(f"Перестало работать: {bad}. "
                                               "Починю после игры, чтобы не прерывать матч.")
                     return
-                if (time.time() - self.settings.get("last_auto_repick", 0) < 6 * 3600
-                        and not getattr(self, "_new_net", False)):
+                if time.time() - self.settings.get("last_auto_repick", 0) < 6 * 3600:
                     self.log("автоподбор уже был недавно, жду, чтобы не дёргать обход")
                     return
                 self.save(last_auto_repick=time.time())
-                self._new_net = False
                 stats.record("repick", reason=bad)
                 self.notify(f"Перестало работать: {bad}. Подбираю стратегию заново…")
                 self._repair = True
@@ -511,33 +505,9 @@ class ActionsMixin(WindowBase):
         self._run(lambda log: tester.telegram_ws_alive(), done)
 
     def _network_changed(self):
-        """Another ISP (ASN): switch to the strategy picked there before, without a pick. An unknown ISP may be
-        re-picked at once if checks fail (the 6 h pause between automatic picks is for one network)."""
-        if tester.vpn_active():
-            return
-        if self.engine != enginemod.ZAPRET1:
-            return  # запомненные сети и общая база посчитаны для стратегий 1.x
-        from app import sharedb
-        def done(who):
-            if not who or who[0] == self.settings.get("net_asn"):
-                return
-            self.save(net_asn=who[0])
-            self._net_remembered = False
+        """Сеть сменилась: обновить подпись провайдера. Стратегию из старой сети не подставляем."""
+        if not tester.vpn_active():
             self.fill_isp()
-            mem = (self.settings.get("networks") or {}).get(who[0])
-            if not mem:
-                self._new_net = True
-                self.log(f"новая сеть: {who[1]} ({who[0]}), если что-то не откроется, подберу стратегию для неё")
-                return
-            self._new_net = False
-            if mem["choice"] == self.settings.get("strategy") or self.busy:
-                return
-            self.save(strategy=mem["choice"], auto_choice=mem["choice"])
-            self.log(f"сеть {who[1]}: включаю стратегию, подобранную для неё раньше")
-            if self.runner.running:
-                self.start_runner()
-            self.refresh()
-        self._run(lambda log: sharedb.isp(), done)
 
     def _vpn_off(self):
         """VPN switched off: Discord stays stuck on connections made through it until restarted."""
@@ -1152,7 +1122,6 @@ class ActionsMixin(WindowBase):
             self.start_runner()
             self._pick_summary()
             self._offer_autostart()
-            self._offer_share()
             self.fill_isp()
         elif cancelled:
             if self.settings.get("strategy"):
@@ -1257,34 +1226,3 @@ class ActionsMixin(WindowBase):
                                 "после включения компьютера.") == QMessageBox.StandardButton.Yes:
             self.cb["autostart"].setChecked(True)  # saves the setting and creates the task
 
-    def _offer_share(self):
-        lp = self.settings.get("last_pick", {})
-        if lp.get("shared") or self.settings.get("share_never") or not lp.get("total"):
-            return
-        box = QMessageBox(self)
-        box.setWindowTitle("Поделиться результатом")
-        box.setText("Подбор завершён. Отправить результат в общую базу?\n\n"
-                    "Другие пользователи вашего провайдера смогут настроиться за секунды. "
-                    "Отправляется только номер сети провайдера (AS) и найденная комбинация, "
-                    "без вашего IP. Откроется страница GitHub (нужен аккаунт).")
-        yes = box.addButton("Поделиться", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Не сейчас", QMessageBox.ButtonRole.RejectRole)
-        never = box.addButton("Больше не спрашивать", QMessageBox.ButtonRole.DestructiveRole)
-        box.exec()
-        if box.clickedButton() is never:
-            self.save(share_never=True)
-        elif box.clickedButton() is yes:
-            def done(url):
-                if url:
-                    import webbrowser
-                    webbrowser.open(url)
-                else:
-                    self.log("не удалось определить провайдера")
-            def make(log):
-                from app import __version__, sharedb
-                who = sharedb.isp()
-                if not who:
-                    return None
-                return sharedb.report_url(who[0], who[1], updater.current_version(), __version__,
-                                          self.settings.get("strategy", {}), lp["score"], lp["total"])
-            self._run(make, done)

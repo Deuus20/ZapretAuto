@@ -12,7 +12,7 @@ import psutil
 from . import paths, vendorcheck
 
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
-CONFLICT = ["GoodbyeDPI", "Killer", "SmartByte", "TracSrvWrapper", "discordfix_zapret", "winws1", "winws2"]
+CONFLICT = ["GoodbyeDPI", "Killer", "SmartByte", "TracSrvWrapper", "discordfix_zapret", "winws1"]  # winws2 is our 2.x engine
 SERVICES = ("BFE", "zapret", "WinDivert", *CONFLICT)
 # Скрипты PowerShell лежат только здесь, а вызывающий код передаёт имя, а не текст: подставленная снаружи строка
 # не может стать кодом (находка 15 отчёта). Состояние всех служб читается одним вызовом, раньше на каждый

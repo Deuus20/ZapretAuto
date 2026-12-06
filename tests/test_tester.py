@@ -11,13 +11,13 @@ def test_auto_pick_keeps_strategy_when_nothing_is_blocked(tmp_path, monkeypatch)
     tester = _fake_pick_env(monkeypatch, tmp_path, baseline_ok=9)
     settings.save_settings(strategy={"base": "ALT12", "picks": {}})
     logs = []
-    assert tester.auto_pick(logs.append, use_shared=False) == {"base": "ALT12", "picks": {}}
+    assert tester.auto_pick(logs.append) == {"base": "ALT12", "picks": {}}
     assert any("почти ничего не блокируется" in m for m in logs)
 
 def test_auto_pick_aborts_on_vpn_without_bypass_route(tmp_path, monkeypatch):
     tester = _fake_pick_env(monkeypatch, tmp_path, baseline_ok=3, vpn="AmneziaVPN", bind=None)
     logs = []
-    assert tester.auto_pick(logs.append, use_shared=False) == {}
+    assert tester.auto_pick(logs.append) == {}
     assert any("VPN" in m for m in logs)
 
 def test_quick_check_majority(tmp_path, monkeypatch):
@@ -164,11 +164,10 @@ def test_auto_pick_keeps_current_unless_clearly_better(tmp_path, monkeypatch):
         return {k: (0.1 if i < ok else None) for i, k in enumerate(keys)}
     monkeypatch.setattr(tester, "test_strategy", fake_test)
     logs = []
-    assert tester.auto_pick(logs.append, use_shared=False) == {"base": "ALT11", "picks": {}}
+    assert tester.auto_pick(logs.append) == {"base": "ALT11", "picks": {}}
     assert any("оставляю текущую" in m for m in logs)
     lp = settings.load_settings()["last_pick"]
     assert lp["before"] == lp["score"] and lp["time"] > 0 and "services" in lp   # summary data for the GUI
-    assert settings.load_settings()["networks"]["AS100"]["choice"] == {"base": "ALT11", "picks": {}}
 
 def test_video_cdn_probe(monkeypatch):
     import sys
@@ -265,7 +264,7 @@ def test_auto_pick_stops_on_forged_dns(monkeypatch):
     started = []
     monkeypatch.setattr(tester, "_auto_pick", lambda *a: started.append(1) or {})
     logs = []
-    assert tester.auto_pick(logs.append, use_shared=False) == {}
+    assert tester.auto_pick(logs.append) == {}
     assert tester.blocked_reason() == "dns" and not started
     assert any("Подбор отменён" in m for m in logs)
 
@@ -274,7 +273,7 @@ def test_auto_pick_can_ignore_dns(monkeypatch):
     from app import diag
     monkeypatch.setattr(diag, "dns_poisoned", lambda: ["ya.ru"])
     monkeypatch.setattr(tester, "_auto_pick", lambda *a: {"base": "ALT8"})
-    assert tester.auto_pick(lambda m: None, use_shared=False, ignore_dns=True) == {"base": "ALT8"}
+    assert tester.auto_pick(lambda m: None, ignore_dns=True) == {"base": "ALT8"}
     assert tester.blocked_reason() is None
 
 

@@ -42,6 +42,7 @@ LOGS = (
 )
 # диагностика: две находки с кнопкой «Исправить» и три спокойных строки — как в руководстве
 DIAG = (
+    {"label": "Движок", "level": "ok", "detail": "Flowseal 2.0.0, версия 2.0.0"},
     {"label": "DNS и DoH", "level": "warn", "fix": "dns_repair",
      "detail": "провайдер подменяет адреса: youtube.com — обход не поможет без защищённого DNS. «Исправить» "
                "включит его в Chrome, Edge и Яндекс.Браузере"},
@@ -102,8 +103,10 @@ def _prepare_data() -> None:
     paths.DATA, paths.LISTS, paths.PRESETS = tmp, tmp / "lists", tmp / "presets"
     settings._cache = None
     settings.save_settings(
-        strategy={"base": "ALT8", "picks": {}},
-        auto_choice={"base": "ALT9", "picks": {}},  # подбор остановился на ALT9, стратегию выбрали вручную
+        engine="flowseal2",
+        engine_choice_made=True,
+        strategy={"base": "FAKE TLS AUTO ALT", "picks": {}},
+        auto_choice={"base": "FAKE TLS AUTO ALT", "picks": {}},
         game_watch=True,
         game_capture=True,
         show_advanced=True,

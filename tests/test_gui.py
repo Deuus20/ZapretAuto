@@ -1292,36 +1292,12 @@ def test_autostart_task_has_no_time_limit():
     assert "-AllowStartIfOnBatteries" in ps and "-DontStopIfGoingOnBatteries" in ps
     assert "-RunLevel Highest" in ps and "-AtLogOn" in ps and "--tray" in ps
 
-def test_gui_network_change_restores_its_strategy(tmp_path, monkeypatch):
-    mobile = {"base": "ALT3", "picks": {}}
-    app, w = _gui(tmp_path, monkeypatch, net_asn="AS100",
-                  networks={"AS200": {"isp": "Mobile", "choice": mobile, "time": 1}})
-    try:
-        monkeypatch.setattr(tester, "vpn_active", lambda: None)
-        monkeypatch.setattr(w, "_run", lambda fn, done, line=None: done(fn(lambda m: None)))
-        started = []
-        monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)
-        monkeypatch.setattr(type(w.runner), "running", property(lambda self: True))
-        monkeypatch.setattr(sharedb, "isp", lambda: ("AS200", "Mobile"))
-        w._network_changed()
-        assert tester.load_settings()["strategy"] == mobile and started    # known network: its pick, no re-pick
-        monkeypatch.setattr(sharedb, "isp", lambda: ("AS300", "Cafe"))
-        w._network_changed()
-        assert w._new_net and tester.load_settings()["net_asn"] == "AS300"  # unknown: may re-pick without the 6 h pause
-    finally:
-        _close(app, w)
-
 def test_gui_isp_line(tmp_path, monkeypatch):
     app, w = _gui(tmp_path, monkeypatch)
     try:
         monkeypatch.setattr(tester, "vpn_active", lambda: None)
         monkeypatch.setattr(w, "_run", lambda fn, done, line=None: done(fn(lambda m: None)))
         monkeypatch.setattr(sharedb, "isp", lambda: ("AS100", "Home ISP"))
-        monkeypatch.setattr(sharedb, "isp_entry",
-                            lambda a, v: {"votes": 3, "reports": 4, "choice": {"base": "ALT8", "picks": {}}})
-        w.fill_isp()
-        assert "Home ISP" in w.lbl_isp.text() and "отчётов: 4" in w.lbl_isp.text() and "та же" in w.lbl_isp.text()
-        monkeypatch.setattr(sharedb, "isp_entry", lambda a, v: None)  # base unreachable (GitHub down)
         w.fill_isp()
         assert w.lbl_isp.text() == "Провайдер: Home ISP"
     finally:

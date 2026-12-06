@@ -66,8 +66,6 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         self._wd_repaired_at = 0.0  # последняя автопочинка службы WinDivert
         self._repick_pending = False
         self._net = None
-        self._new_net = False  # сеть сменилась: можно подбирать без паузы
-        self._net_remembered = False  # текущая сеть уже записана в общую базу
         self._last_check = 0.0
         self._vpn_was = None
         self._next_health = time.time() + 30  # status chips soon after start
@@ -227,7 +225,7 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
             self.log(f"движок {enginemod.title(self.engine)} не установлен, включаю Flowseal 1.10.4")
             self.engine = enginemod.ZAPRET1
             self.runner = enginemod.runner(self.engine)
-            self.save(engine=self.engine,
+            self.save(engine=self.engine, engine_choice_made=True,
                       strategy=self.settings.get(enginemod.STRATEGY_KEYS[self.engine]) or {})
             self.reload_strategies()
         self._next_update_check = time.time() + UPDATE_EVERY

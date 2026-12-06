@@ -70,8 +70,10 @@ def test_settings_migration_moves_strategy_and_drops_zapret2(tmp_path, monkeypat
     settings.save_settings(strategy={"base": "ALT8", "picks": {}}, zapret2=True, zapret2_auto=True)
     settings.migrate()
     got = settings.load_settings()
-    assert got["engine"] == "zapret1"
+    assert got["engine"] == "flowseal2"
+    assert got["engine_choice_made"] is True
     assert got["strategy_zapret1"] == {"base": "ALT8", "picks": {}}
+    assert got["strategy"] == {}
     assert "zapret2" not in got and "zapret2_auto" not in got
 
 
@@ -131,7 +133,6 @@ def test_engine2_finds_and_validates_its_root(tmp_path):
 
 
 def test_engine2_list_sync_keeps_full_ipset(tmp_path, monkeypatch):
-    """В 2.0.0 ipset-all.txt это заглушка: полный список из .backup, существующий не затираем."""
     monkeypatch.setattr(paths, "VENDOR", tmp_path / "vendor")
     (tmp_path / "vendor" / "lists").mkdir(parents=True)
     monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
@@ -167,3 +168,22 @@ def test_gui_engine_switch_keeps_each_strategy(tmp_path, monkeypatch):
         assert started  # вернулись на сохранённую стратегию и запустили её
     finally:
         _close(app, w)
+
+
+def test_bundled_engine_is_used_when_data_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "VENDOR", tmp_path / "vendor")
+    bundled = tmp_path / "vendor" / "flowseal2"
+    (bundled / "bin").mkdir(parents=True)
+    (bundled / "bin" / "winws2.exe").write_bytes(b"")
+    (bundled / "lua").mkdir()
+    (bundled / "VERSION").write_text("2.0.0", encoding="utf-8")
+    monkeypatch.setattr(engine2, "base", lambda: tmp_path / "data")
+    assert engine2.root() == bundled and engine2.version() == "2.0.0"
+
+
+def test_fresh_install_defaults_to_flowseal2(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    settings._cache = None
+    assert settings.first_run()
+    got = settings.load_settings()
+    assert got["engine"] == "flowseal2" and got["engine_choice_made"] is True

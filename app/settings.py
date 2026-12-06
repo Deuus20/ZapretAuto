@@ -13,7 +13,7 @@ _cache: tuple[float, dict] | None = None
 # a fresh install (no settings.json yet) starts with these: games are watched and their traffic goes through
 # the bypass, the app comes up with Windows, full settings are shown. main.py calls first_run() at start.
 FIRST_RUN = {"game_watch": True, "game_capture": True, "game_tcp": True, "game_udp": True, "autostart": True,
-             "show_advanced": True, "engine": "zapret1"}
+             "show_advanced": True, "engine": "flowseal2", "engine_choice_made": True}
 def _file():
     return paths.DATA / "settings.json"
 def load_settings(strict: bool = False) -> dict:
@@ -87,13 +87,23 @@ def migrate() -> None:
         if not d:
             return
         changed = False
-        if d.get("engine") not in ENGINE_KEYS:
-            d["engine"] = "zapret1"
+        if not d.get("engine_choice_made"):
+            if d.get("engine") == "flowseal2":
+                d["engine_choice_made"] = True  # уже на новом движке: выбор не сбрасываем
+            else:
+                if "strategy" in d and "strategy_zapret1" not in d:
+                    d["strategy_zapret1"] = d["strategy"]
+                d["strategy"] = d.get("strategy_flowseal2") or {}
+                d["engine"] = "flowseal2"  # новый стандарт; явный выбор пользователя не трогаем
+                d["engine_choice_made"] = True
+            changed = True
+        elif d.get("engine") not in ENGINE_KEYS:
+            d["engine"] = "flowseal2"
             changed = True
         if "strategy" in d and "strategy_zapret1" not in d:
             d["strategy_zapret1"] = d["strategy"]
             changed = True
-        for dead in ("zapret2", "zapret2_auto"):
+        for dead in ("zapret2", "zapret2_auto", "networks", "net_asn", "share_never"):
             if dead in d:
                 d.pop(dead)
                 changed = True

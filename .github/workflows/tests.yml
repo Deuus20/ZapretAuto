@@ -3,7 +3,7 @@ name: tests
 on:
   push:
     branches: [main]
-    paths-ignore: ["strategies-db.json", "games-db.json", "docs/**", "*.md"]
+    paths-ignore: ["games-db.json", "docs/**", "*.md"]
   pull_request:
 
 # Проверкам нужен только код: ни записи в репозиторий, ни токена в git-конфиге.

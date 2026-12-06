@@ -471,7 +471,7 @@ def blocked_reason() -> str | None:
     return _blocked
 
 
-def auto_pick(log=print, use_shared: bool | None = None, stop=lambda: False, ignore_dns: bool = False,
+def auto_pick(log=print, stop=lambda: False, ignore_dns: bool = False,
               engine: str | None = None) -> dict:
     """Test every strategy, mix the best profile per group, save to data/settings.json.
 
@@ -504,13 +504,13 @@ def auto_pick(log=print, use_shared: bool | None = None, stop=lambda: False, ign
     except OSError:
         before = None
     try:
-        return _auto_pick(log, use_shared, stop, eng)
+        return _auto_pick(log, stop, eng)
     finally:
         BIND = None  # the VPN bypass address must not stick to later probes (diagnostics after the VPN is off)
         if before is not None:  # failures under a bad candidate must not desync those sites for good
             with contextlib.suppress(OSError):
                 auto.write_bytes(before)
-def _auto_pick(log, use_shared, stop, engine: str = "zapret1") -> dict:
+def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
     from . import engine as enginemod
     runner, targets = Runner(engine), load_targets(engine)
     if engine == enginemod.ZAPRET1:
@@ -527,11 +527,6 @@ def _auto_pick(log, use_shared, stop, engine: str = "zapret1") -> dict:
                 "Отключите VPN или настройте раздельное туннелирование.")
             return {}
         log(f"Включён VPN «{vpn}», проверяю мимо него, через адаптер {BIND}.")
-    if use_shared is None:  # shared picks are a fast first setup; re-picks always search fully
-        use_shared = not load_settings().get("strategy")
-    shared = _try_shared(runner, targets, log) if (use_shared and engine == enginemod.ZAPRET1) else None
-    if shared:
-        return shared
     results: dict[str, Any] = {"_baseline": probe_all(targets)}
     n = len(targets)
     base_ok = score(results["_baseline"])[0]
@@ -611,29 +606,12 @@ def _auto_pick(log, use_shared, stop, engine: str = "zapret1") -> dict:
                   last_pick={"score": totals[win][0], "total": len(targets) * ROUNDS, "time": time.time(),
                              "before": totals["current"][0] if cur_s else None,
                              "services": _services(results[f"final:{win}"])})
-    if engine == enginemod.ZAPRET1:
-        remember_network(choice)
     if choice["picks"]:  # name what was mixed, not just "a combination"
         names = [choice["base"]] + [n for n in dict.fromkeys(choice["picks"].values()) if n != choice["base"]]
         log("Готово. Выбрано: комбинация " + " + ".join(names))
     else:
         log(f"Готово. Выбрано: {choice['base']}")
     return choice
-def remember_network(choice: dict, who: tuple[str, str] | None = None) -> None:
-    """Remember the pick for this ISP (ASN): back on that network, it is switched on at once, without a pick.
-    Not behind a VPN: the ASN would be the VPN's."""
-    if not choice or vpn_active():
-        return
-    if who is None:
-        from . import sharedb
-        who = sharedb.isp()
-    if not who:
-        return
-    from . import settings as settings_mod
-    with settings_mod._lock:  # read-modify-write: a health check and a pick finishing together lost one network
-        nets = dict(load_settings().get("networks") or {})
-        nets[who[0]] = {"isp": who[1], "choice": choice, "time": time.time()}
-        save_settings(networks=nets, net_asn=who[0])
 def _services(runs: list[dict]) -> dict[str, bool]:
     """Per service (QUICK): passed in most of these runs, the status chips right after a pick."""
     out = {}
@@ -642,38 +620,8 @@ def _services(runs: list[dict]) -> dict[str, bool]:
         if got:
             out[name] = sum(got) * 2 > len(got)
     return out
-def _try_shared(runner: Runner, targets, log) -> dict | None:
-    """Use a combination proven by other users of the same ISP if it passes here too (~30 s)."""
-    from . import sharedb, updater
-    try:
-        who = sharedb.isp()
-        if not who:
-            return None
-        ver = updater.current_version()
-        c = sharedb.suggestion(who[0], ver)
-        if not c:
-            log(f"Провайдер {who[1]} ({who[0]}): в общей базе пока нет данных, полный подбор.")
-            return None
-        by = {s.name: s for s in strategies.load_all()}
-        if c["base"] not in by or any(n not in by for n in c.get("picks", {}).values()):
-            return None
-        s = strategies.mix("mix", {g: by[n] for g, n in c["picks"].items()}, by[c["base"]]) if c.get("picks") \
-            else by[c["base"]]
-        log(f"Провайдер {who[1]}: проверяю комбинацию из общей базы…")
-        runs = [r for r in (test_strategy(runner, s, targets) for _ in range(ROUNDS)) if r]
-        ok = sum(score(r)[0] for r in runs)
-        total = len(targets) * ROUNDS
-        log(f"  результат: {ok} из {total}")
-        if ok >= 0.92 * total:
-            save_settings(strategy=c, auto_choice=c, last_pick={"score": ok, "total": total, "shared": True,
-                                                                "time": time.time(), "services": _services(runs)})
-            remember_network(c, who)
-            log("Готово: взята проверенная комбинация для вашего провайдера.")
-            return c
-        log("Комбинация из базы здесь работает хуже, запускаю полный подбор.")
-    except Exception as e:  # noqa: BLE001
-        log(f"общая база недоступна: {e}")
-    return None
+
+
 def chosen_strategy(engine: str | None = None) -> strategies.StrategyLike | None:
     from . import engine as enginemod
     eng = enginemod.normalize(engine or load_settings().get("engine"))
