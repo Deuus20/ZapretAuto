@@ -16,6 +16,20 @@ PRESET_PREFIX = "свой: "  # a user preset sits in data/presets and is listed
 PRESET_MAX_BYTES = 256 * 1024  # a real general*.bat is 5-8 KB; bigger is not a preset
 _BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _PORTS = re.compile(r"^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$")
+# пресет с форума это чужой файл, а его аргументы уходят в winws, который работает от администратора.
+# Запрещены опции, которые пишут файлы или подменяют фильтр захвата: --debug=@файл открывает файл на
+# запись и очищает его ещё при разборе аргументов, --hostlist-auto-debug дописывает, --pidfile пишет,
+# --wf-save пишет, --wf-raw/--wf-raw-part заменяют фильтр целиком (и обходят исключения VPN и игр).
+BANNED_PRESET_OPTS = frozenset({"debug", "pidfile", "hostlist-auto-debug", "wf-raw", "wf-raw-part", "wf-save"})
+# опции, значение которых путь к файлу: даже без @ путь обязан вести в lists/ или bin/, иначе пресет
+# читал бы любой файл (например --dpi-desync-fake-tls=@C:\Users\...\secret) от имени администратора
+PATH_OPTS = frozenset({
+    "hostlist", "hostlist-exclude", "hostlist-auto", "ipset", "ipset-exclude",
+    "dpi-desync-fake-http", "dpi-desync-fake-tls", "dpi-desync-fake-quic", "dpi-desync-fake-wireguard",
+    "dpi-desync-fake-dht", "dpi-desync-fake-discord", "dpi-desync-fake-stun", "dpi-desync-fake-syndata",
+    "dpi-desync-fake-unknown", "dpi-desync-fake-unknown-udp", "dpi-desync-split-seqovl-pattern",
+    "dpi-desync-fakedsplit-pattern", "dpi-desync-udplen-pattern",
+})
 def valid_ports(s: str) -> bool:
     """'1024-1934,1936-65535': ports 1..65535, ranges low-high, comma-separated (WinDivert/winws syntax)."""
     s = (s or "").replace(" ", "")
@@ -33,6 +47,65 @@ def game_ports() -> tuple[str, str]:
     st = load_settings()
     t, u = (st.get("game_ports_tcp") or "").replace(" ", ""), (st.get("game_ports_udp") or "").replace(" ", "")
     return (t if valid_ports(t) else GAME_TCP), (u if valid_ports(u) else GAME_UDP)
+
+
+def _inside(p: str, roots: tuple[str, ...]) -> bool:
+    """Лежит ли нормализованный путь внутри одного из корней (без учёта регистра на Windows)."""
+    for root in roots:
+        try:
+            if os.path.commonpath([p, root]) == root:
+                return True
+        except ValueError:  # разные диски
+            continue
+    return False
+
+
+_HEX = re.compile(r"^0x[0-9a-fA-F,]+$")
+
+
+def _preset_file(value: str) -> str | None:
+    """Какой файл читает опция: @файл, +N@файл или просто путь. None для hex-данных."""
+    v = value.strip()
+    if v.startswith("@"):  # @файл: имя может начинаться с 0x, это всё равно файл
+        return v[1:]
+    if v.startswith("+"):
+        _, sep, rest = v.partition("@")
+        return rest if sep else v
+    return None if _HEX.match(v) else v  # --dpi-desync-fake-tls=0x16,0x03: данные, а не файл
+
+
+def check_untrusted(args: list[str]) -> None:
+    """Проверить аргументы чужого пресета: без записи файлов и без выхода за lists/ и bin/.
+
+    Только для пресетов. Штатные general*.bat приходят из проверенного архива Flowseal и могут
+    использовать любые опции winws, в том числе новые, поэтому их не ограничиваем.
+
+    Проверка лексическая (abspath + общий префикс), без разыменования junction'ов: ссылку внутри
+    data/lists может создать только тот, у кого уже есть запись в data, а от такого пользователя
+    защищает не это, а проверка аргументов."""
+    roots = tuple(os.path.normcase(os.path.abspath(r)) for r in (paths.LISTS, paths.BIN))
+    for arg in args[1:]:
+        if not arg.startswith("--"):
+            raise ValueError(f"в пресете лишний аргумент: {arg[:80]}")
+        name, sep, value = arg.partition("=")
+        opt = name[2:].lower()
+        if opt in BANNED_PRESET_OPTS:
+            raise ValueError(f"в пресете запрещённая опция {name}: она может писать файлы от имени "
+                             "администратора или подменить фильтр захвата")
+        if not sep or not (value.startswith("@") or opt in PATH_OPTS):
+            continue
+        path = _preset_file(value)
+        if path is None:
+            continue
+        p = Path(path)
+        if not p.is_absolute():
+            p = paths.BIN / p  # winws запускается с рабочим каталогом bin
+        try:
+            real = os.path.normcase(os.path.abspath(p))
+        except (OSError, ValueError):
+            raise ValueError(f"пресет ссылается на непроверяемый файл: {path[:120]}") from None
+        if not _inside(real, roots):
+            raise ValueError(f"пресет ссылается на файл вне папок lists и bin: {path[:120]}")
 @dataclass
 class Profile:
     args: list[str]
@@ -62,6 +135,7 @@ class Strategy:
     wf_udp: str
     profiles: list[Profile] = field(default_factory=list)
     path: Path | None = None  # файл-источник; у ручного микса его нет
+    untrusted: bool = False  # пресет с форума: его argv проверяется, файлы только из lists/ и bin/
     def argv(self, game_tcp: bool = False, game_udp: bool = False, auto_hostlist: bool = False) -> list[str]:
         gt, gu = game_ports()
         subs = {
@@ -103,6 +177,8 @@ class Strategy:
         left = sorted({v for a in out for v in re.findall(r"%[\w~]+%", a)})
         if left:
             raise ValueError(f"{self.name}: unknown variables {left}")
+        if self.untrusted:  # чужой пресет: winws работает от админа, файлы только из lists/ и bin/
+            check_untrusted(out)
         return out
 def parse_bat(path: Path) -> Strategy:
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -145,17 +221,24 @@ def import_preset(src: str | Path) -> str:
         raise ValueError("файл больше 256 КБ, это не похоже на пресет zapret")
     if "winws.exe" not in raw.decode("utf-8", errors="replace"):
         raise ValueError("в файле нет команды winws.exe: это не пресет zapret")
-    s = parse_bat(src)
-    if not s.profiles or not any(a.startswith("--filter-") for pr in s.profiles for a in pr.args):
-        raise ValueError("в пресете нет ни одного профиля с --filter-")
-    s.argv()  # проверяет %BIN%/%LISTS%, порты и неизвестные переменные
     name = re.sub(r"^general\s*\(?|\)?$", "", src.stem).strip() or "preset"
     name = _BAD_NAME.sub("_", name)[:80].strip(" .") or "preset"
     paths.PRESETS.mkdir(parents=True, exist_ok=True)
     dst = paths.PRESETS / f"{name}.bat"
     if dst.exists():  # не затирать чужой пресет молча: пусть пользователь переименует файл
         raise ValueError(f"пресет «{name}» уже есть: переименуйте файл и попробуйте снова")
-    dst.write_bytes(raw)
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.write_bytes(raw)  # проверяем именно те байты, которые попадут в data/presets
+    try:
+        s = parse_bat(tmp)
+        if not s.profiles or not any(a.startswith("--filter-") for pr in s.profiles for a in pr.args):
+            raise ValueError("в пресете нет ни одного профиля с --filter-")
+        s.untrusted = True  # файл с форума: проверяем аргументы как чужие
+        s.argv()  # проверяет %BIN%/%LISTS%, порты, неизвестные переменные и опасные опции winws
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, dst)
     return PRESET_PREFIX + name
 _CACHE: tuple[tuple, list[Strategy]] | None = None
 def _sources() -> list[tuple[Path, bool]]:
@@ -191,6 +274,7 @@ def load_all(log=None) -> list[Strategy]:
     for p, preset in _sources():
         try:
             s = parse_bat(p)
+            s.untrusted = preset  # файл из data/presets мог положить кто угодно, проверяем при каждом запуске
             if preset:
                 s.name = PRESET_PREFIX + s.name
             if not s.profiles or not any(a.startswith("--filter-") for pr in s.profiles for a in pr.args):
@@ -224,7 +308,8 @@ def mix(name: str, picks: dict[str, Strategy], base: Strategy) -> Strategy:
         src = picks.get(p.group)
         alt = next((q for q in src.profiles if q.group == p.group), None) if src else None
         profiles.append(alt or p)
-    return Strategy(name, base.wf_tcp, base.wf_udp, profiles)
+    untrusted = base.untrusted or any(s.untrusted for s in picks.values())
+    return Strategy(name, base.wf_tcp, base.wf_udp, profiles, untrusted=untrusted)
 
 
 def to_bat(s: Strategy) -> str:
@@ -250,6 +335,7 @@ def save_preset(name: str, s: Strategy) -> str:
     tmp.write_text(to_bat(s), encoding="utf-8")
     try:
         check = parse_bat(tmp)  # файл должен читаться обратно, иначе winws не запустится
+        check.untrusted = True  # он ляжет в data/presets: проверяем как чужой, а не как штатный
         check.argv()
     except Exception:
         tmp.unlink(missing_ok=True)

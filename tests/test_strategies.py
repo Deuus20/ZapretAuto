@@ -217,3 +217,70 @@ def test_strategies_cached_until_vendor_changes(tmp_path, monkeypatch):
     (tmp_path / "general.bat").write_text(src + "\nrem touched\n", encoding="utf-8")
     strategies.load_all()
     assert len(calls) > parsed, "после обновления vendor кэш должен устареть"
+
+
+def _preset_bat(*extra: str) -> str:
+    """Минимальный валидный пресет: один профиль и дополнительные аргументы для проверки."""
+    return ('@echo off\n"%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 '
+            '--new --filter-tcp=443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake '
+            + " ".join(extra) + "\n")
+
+
+@pytest.mark.parametrize("opt", sorted(strategies.BANNED_PRESET_OPTS))
+def test_preset_rejects_file_writing_options(tmp_path, monkeypatch, opt):
+    """Пресет с форума не должен уметь писать файлы от админа через winws."""
+    monkeypatch.setattr(paths, "PRESETS", tmp_path / "presets")
+    f = tmp_path / "EVIL.bat"
+    f.write_text(_preset_bat(f"--{opt}=x"), encoding="utf-8")
+    with pytest.raises(ValueError, match=opt):
+        strategies.import_preset(f)
+    assert not (paths.PRESETS / "EVIL.bat").exists()
+
+
+@pytest.mark.parametrize("arg", [
+    r"--dpi-desync-fake-tls=@C:\Windows\win.ini",
+    r"--dpi-desync-fake-tls=+123@C:\Windows\win.ini",
+    r"--hostlist=C:\Windows\System32\drivers\etc\hosts",
+    r"--ipset=..\..\..\..\Windows\win.ini",
+    r"--hostlist=0x\..\..\..\..\Windows\hosts",
+])
+def test_preset_rejects_files_outside_lists_and_bin(tmp_path, monkeypatch, arg):
+    """Любой путь в пресете обязан вести в lists/ или bin/, иначе это чтение чужого файла."""
+    monkeypatch.setattr(paths, "PRESETS", tmp_path / "presets")
+    f = tmp_path / "EVIL.bat"
+    f.write_text(_preset_bat(arg), encoding="utf-8")
+    with pytest.raises(ValueError, match="вне папок|непроверяемый"):
+        strategies.import_preset(f)
+
+
+def test_preset_allows_its_own_lists_and_hex_payloads(tmp_path, monkeypatch):
+    """Свои списки и hex-данные вместо файла остаются разрешены: обычные пресеты не ломаются."""
+    monkeypatch.setattr(paths, "PRESETS", tmp_path / "presets")
+    f = tmp_path / "LMU.bat"
+    f.write_text(_preset_bat(r"--dpi-desync-fake-tls=@%LISTS%tls_clienthello_www_google_com.bin",
+                             "--dpi-desync-fake-quic=0x40,0x00,0x00"), encoding="utf-8")
+    assert strategies.import_preset(f) == "свой: LMU"
+
+
+def test_planted_preset_is_rejected_at_start(tmp_path, monkeypatch):
+    """Файл в data/presets могли положить мимо программы: он проверяется при каждом запуске."""
+    monkeypatch.setattr(paths, "PRESETS", tmp_path)
+    (tmp_path / "EVIL.bat").write_text(_preset_bat(r"--debug=@C:\Windows\Temp\pwn.log"), encoding="utf-8")
+    logs = []
+    got = strategies.load_all(logs.append)
+    assert "свой: EVIL" not in [s.name for s in got]
+    assert any("EVIL.bat пропущен" in m and "запрещённая опция" in m for m in logs)
+
+
+def test_vendor_strategies_stay_trusted():
+    """Штатные стратегии Flowseal не ограничиваем: новая опция winws не должна их отключать."""
+    all_s = strategies.load_all()
+    assert all_s and all(not s.untrusted for s in all_s)
+
+
+def test_mix_of_a_preset_stays_untrusted():
+    """Микс, в который взяли профиль из пресета, тоже проверяется как пресет."""
+    trusted = strategies.Strategy("base", "80,443", "443", [])
+    untrusted = strategies.Strategy("u", "80,443", "443", [], untrusted=True)
+    assert strategies.mix("m", {}, trusted).untrusted is False
+    assert strategies.mix("m", {"tcp:443:any": untrusted}, trusted).untrusted is True

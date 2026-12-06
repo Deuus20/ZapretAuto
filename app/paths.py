@@ -36,6 +36,27 @@ def _lock_down(d: Path) -> bool:
     except OSError:
         return False
     return _data_dir_safe(d)
+
+
+def ensure_data_locked(d: Path) -> bool:
+    """Portable copy: keep data, lists, presets and settings.json admin-only.
+
+    Это защита от других учётных записей на общем ПК, а не от процессов того же пользователя:
+    владелец папки может вернуть себе права. От подсунутого пресета защищает не этот ACL, а проверка
+    аргументов в strategies.check_untrusted (пресеты проверяются при каждом запуске)."""
+    if not PORTABLE:
+        return False
+    ok = _lock_down(d)
+    for name in ("lists", "presets"):
+        p = d / name
+        if p.is_dir():  # созданные раньше с явными правами: меняем DACL и у них
+            ok = _lock_down(p) and ok
+    cfg = d / "settings.json"
+    if cfg.is_file():
+        ok = _lock_down(cfg) and ok
+    return ok
+
+
 _OWNERS = ("S-1-5-32-544", "S-1-5-18")  # BUILTIN\Administrators, NT AUTHORITY\SYSTEM
 _USERS_SID = "S-1-5-32-545"              # BUILTIN\Users: чтение и запуск, без записи
 _READ_MASK = 0x001200A9                  # FILE_GENERIC_READ|FILE_GENERIC_EXECUTE
@@ -211,6 +232,7 @@ def _pick_data() -> Path:
         t = d / ".w"
         t.write_text("1")
         t.unlink()
+        DATA_LOCKED = ensure_data_locked(d)  # портативная копия: data не должна быть доступна на запись другим
         return d
     except OSError:
         pass

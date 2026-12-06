@@ -110,3 +110,19 @@ def test_stats_uptime_without_stop_and_locked_file(tmp_path, monkeypatch):
     stats.record("crash")                                                  # no exception, history kept
     monkeypatch.undo()
     assert len(_json.loads((tmp_path / "stats.json").read_text(encoding="utf-8"))) == 4
+
+
+def test_portable_data_is_locked_only_in_portable_copy(tmp_path, monkeypatch):
+    """Портативная копия: data, lists, presets и settings.json запираются от других учётных записей."""
+    calls = []
+    monkeypatch.setattr(paths, "PORTABLE", True)
+    monkeypatch.setattr(paths, "_lock_down", lambda p: calls.append(Path(p)) or True)
+    (tmp_path / "lists").mkdir()
+    (tmp_path / "presets").mkdir()
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    assert paths.ensure_data_locked(tmp_path) is True
+    assert {tmp_path, tmp_path / "lists", tmp_path / "presets", tmp_path / "settings.json"} <= set(calls)
+    calls.clear()
+    monkeypatch.setattr(paths, "PORTABLE", False)
+    assert paths.ensure_data_locked(tmp_path) is False
+    assert calls == []
