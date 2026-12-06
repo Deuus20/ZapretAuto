@@ -14,6 +14,28 @@ def test_auto_pick_keeps_strategy_when_nothing_is_blocked(tmp_path, monkeypatch)
     assert tester.auto_pick(logs.append) == {"base": "ALT12", "picks": {}}
     assert any("почти ничего не блокируется" in m for m in logs)
 
+def test_auto_pick_engine2_current_does_not_crash(tmp_path, monkeypatch):
+    from app import engine as enginemod
+    from app import strategies2
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    (tmp_path / "lists").mkdir()
+    settings._cache = None
+    settings.save_settings(engine="flowseal2", strategy={"base": "A", "picks": {}}, mix_flowseal2=True)
+    targets = [tester.Target(f"T{i}", "https://x", group="tcp:443:list-google" if i < 2 else "tcp:80,443:list-general")
+               for i in range(4)]
+    monkeypatch.setattr(tester, "Runner", lambda eng: type("R", (), {"stop": lambda self: None})())
+    monkeypatch.setattr(tester, "load_targets", lambda *a, **k: targets)
+    monkeypatch.setattr(tester, "vpn_active", lambda: None)
+    monkeypatch.setattr(tester, "probe_all", lambda ts: {t.key: (0.1 if i < 1 else None) for i, t in enumerate(ts)})
+    monkeypatch.setattr(tester, "test_strategy", lambda runner, s, ts: {t.key: 0.1 for t in ts})
+    a = strategies2.Strategy2("A", "443", "443", [])
+    b = strategies2.Strategy2("B", "443", "443", [])
+    monkeypatch.setattr(enginemod, "strategies_for", lambda eng: [a, b])
+    out = tester._auto_pick(lambda m: None, lambda: False, "flowseal2")
+    assert out["base"] == "A" and out.get("picks") == {}
+
+
 def test_auto_pick_aborts_on_vpn_without_bypass_route(tmp_path, monkeypatch):
     tester = _fake_pick_env(monkeypatch, tmp_path, baseline_ok=3, vpn="AmneziaVPN", bind=None)
     logs = []

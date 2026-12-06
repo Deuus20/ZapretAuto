@@ -227,7 +227,7 @@ def target_group(t: Target) -> str:
     if _in_ipset_all(t.host) or not load_settings().get("auto_hostlist", True):  # unresolved: as before
         return "tcp:80,443,8443:ipset-all"
     return "tcp:80,443:list-general"
-_ipset_cache: tuple[int, list[int], list[int]] = (0, [], [])  # (mtime, начала диапазонов, концы), по возрастанию
+_ipset_cache: tuple[tuple[str, int], list[int], list[int]] = (("", 0), [], [])  # (path, mtime), диапазоны, концы
 def _in_ipset_all(host: str) -> bool | None:
     """Whether host's IPv4 falls in ipset-all.txt; None if it can't be resolved.
 
@@ -238,8 +238,8 @@ def _in_ipset_all(host: str) -> bool | None:
     try:
         ip = int(ipaddress.IPv4Address(socket.gethostbyname(host)))
         f = paths.LISTS / "ipset-all.txt"
-        m = f.stat().st_mtime_ns
-        if _ipset_cache[0] != m:
+        key = (str(f), f.stat().st_mtime_ns)
+        if _ipset_cache[0] != key:
             spans = []
             for ln in f.read_text(encoding="utf-8", errors="ignore").split():
                 try:
@@ -255,7 +255,7 @@ def _in_ipset_all(host: str) -> bool | None:
                     merged[-1][1] = max(merged[-1][1], hi)
                 else:
                     merged.append([lo, hi])
-            _ipset_cache = (m, [a for a, _ in merged], [b for _, b in merged])
+            _ipset_cache = (key, [a for a, _ in merged], [b for _, b in merged])
     except (OSError, ValueError):
         return None
     i = bisect.bisect_right(_ipset_cache[1], ip) - 1
@@ -588,7 +588,7 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
                 from . import strategies2
                 cur_s = (strategies2.mix("current", {g: by[x] for g, x in current["picks"].items() if x in by},
                                          by[current["base"]])
-                         if current.get("picks") else by[current["base"]])
+                         if current.get("picks") else strategies2.mix("current", {}, by[current["base"]]))
             if cur_s:
                 finalists.append(cur_s)
         except KeyError:  # strategy vanished after a zapret update
