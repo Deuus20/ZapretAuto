@@ -83,11 +83,17 @@ class Runner:
             log = output_file(self.engine)
             log.parent.mkdir(parents=True, exist_ok=True)
             kill_strays(Path(argv[0]))
-            self._out = open(log, "wb")  # a file, not a PIPE: an undrained pipe would block winws
-            self.proc = subprocess.Popen(
-                argv, cwd=Path(argv[0]).parent, creationflags=CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
-                stdout=self._out, stderr=subprocess.STDOUT,
-            )
+            out = open(log, "wb")  # a file, not a PIPE: an undrained pipe would block winws
+            self._out = out
+            try:
+                self.proc = subprocess.Popen(
+                    argv, cwd=Path(argv[0]).parent, creationflags=CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+                    stdout=out, stderr=subprocess.STDOUT,
+                )
+            except BaseException:
+                out.close()
+                self._out = None
+                raise
             self.current = s
     def stop(self) -> None:
         with self._lock:

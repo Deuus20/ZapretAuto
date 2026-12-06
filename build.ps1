@@ -10,6 +10,7 @@ Remove-Item $bt -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $bt | Out-Null
 & .venv\Scripts\python -m pytest -q -p no:cacheprovider --basetemp $bt tests
 if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+Remove-Item $bt -Recurse -Force -ErrorAction SilentlyContinue
 & .venv\Scripts\pyinstaller --noconfirm --clean --windowed --uac-admin --icon assets\icon.ico --collect-all curl_cffi --name ZapretAuto `
   --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtQuick `
   --exclude-module PySide6.QtQml --exclude-module PySide6.QtPdf --exclude-module PySide6.QtSvg `
