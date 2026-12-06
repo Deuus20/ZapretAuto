@@ -1,4 +1,4 @@
-"""Start/stop winws.exe (single instance)."""
+"""Start/stop the selected bypass engine (winws.exe or winws2.exe), one at a time."""
 import contextlib
 import ctypes
 import hashlib
@@ -14,7 +14,7 @@ import psutil
 from . import paths, vpn
 from .strategies import StrategyLike
 
-EXES = ("winws.exe", "winws2.exe")  # winws2: experimental zapret2 mode
+EXES = ("winws.exe", "winws2.exe")  # winws2: Flowseal 2.x engine (winws2 + Lua)
 CREATE_NO_WINDOW = 0x08000000
 ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000  # every captured game packet waits for winws: don't queue it behind the game
 def is_admin() -> bool:
@@ -49,8 +49,27 @@ def _stray_winws() -> bool:
     except psutil.Error:
         return True
     return False
+def kill_strays(exe: Path) -> None:
+    """Kill winws of this very engine (same exe file) left by a .bat or a previous app run.
+
+    Only the exact file: the other engine and foreign copies have different paths and stay."""
+    try:
+        for p in psutil.process_iter(["name"]):
+            if (p.info["name"] or "").lower() not in EXES:
+                continue
+            try:
+                running = p.exe()
+            except (psutil.Error, OSError):
+                continue
+            if running and _same_file(running, exe):
+                with contextlib.suppress(psutil.Error, OSError):
+                    p.kill()
+                    p.wait(3)
+    except psutil.Error:
+        pass
 class Runner:
-    def __init__(self) -> None:
+    def __init__(self, engine: str = "zapret1") -> None:
+        self.engine = engine
         self.proc: subprocess.Popen | None = None
         self.current: StrategyLike | None = None
         self._out = None  # winws output file of the current run
@@ -66,16 +85,23 @@ class Runner:
         """skip: servers of games switched off by hand, left out of the capture like VPN servers."""
         with self._lock:
             self.stop()
-            paths.sync_lists()
             try:
                 self.vpn_ips = vpn.write_exclude()
             except Exception:  # noqa: BLE001
                 self.vpn_ips = set()
-            argv, self.unwatched = slim(s.argv(game_tcp, game_udp, auto_hostlist))
-            # VPN servers first: only 64 fit, and a dropped one put the whole tunnel back through winws
-            argv = uncapture(argv, sorted(self.vpn_ips) + sorted(set(skip) - self.vpn_ips))
-            log = output_file()
+            raw = s.argv(game_tcp, game_udp, auto_hostlist)
+            if self.engine == "zapret1":
+                paths.sync_lists()
+                argv, self.unwatched = slim(raw)
+                # VPN servers first: only 64 fit, and a dropped one put the whole tunnel back through winws
+                argv = uncapture(argv, sorted(self.vpn_ips) + sorted(set(skip) - self.vpn_ips))
+            else:
+                paths.sync_lists(Path(raw[0]).parent.parent / "lists")
+                self.unwatched = {}
+                argv = raw
+            log = output_file(self.engine)
             log.parent.mkdir(parents=True, exist_ok=True)
+            kill_strays(Path(argv[0]))
             self._out = open(log, "wb")  # a file, not a PIPE: an undrained pipe would block winws
             self.proc = subprocess.Popen(
                 argv, cwd=Path(argv[0]).parent, creationflags=CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
@@ -91,11 +117,6 @@ class Runner:
                     p.wait(5)
                 except subprocess.TimeoutExpired:
                     p.kill()
-            if _stray_winws():  # instances started by upstream .bat files or a previous run
-                for exe in EXES:
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        subprocess.run(["taskkill", "/F", "/IM", exe], capture_output=True,
-                                       creationflags=CREATE_NO_WINDOW, timeout=10)
             self.proc = self.current = None
             out = getattr(self, "_out", None)
             if out:
@@ -222,12 +243,12 @@ def compiles(flt: str) -> bool:
         return bool(f(flt.encode(), 0, None, 0, None, None))  # layer 0: NETWORK, as winws opens it
     except (OSError, AttributeError):
         return False
-def output_file() -> Path:
+def output_file(engine: str = "zapret1") -> Path:
     """What winws printed in its last run (errors such as a WinDivert driver that won't load)."""
-    return paths.DATA / "logs" / "winws.log"
-def last_output(lines: int = 20) -> str:
+    return paths.DATA / "logs" / ("winws.log" if engine == "zapret1" else "winws2.log")
+def last_output(lines: int = 20, engine: str = "zapret1") -> str:
     try:
-        text = output_file().read_bytes().decode("utf-8", errors="replace")
+        text = output_file(engine).read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return ""
     return "\n".join(text.splitlines()[-lines:])

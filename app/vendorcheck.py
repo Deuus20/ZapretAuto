@@ -13,7 +13,7 @@ from .signing import file_sha256
 
 MANIFEST = "MANIFEST.sha256"
 # что проверяем: исполняемые файлы обхода, драйвер, стратегии и версия vendor
-PATTERNS = ("bin/*", "general*.bat", "VERSION")
+PATTERNS = ("bin/*", "general*.bat", "VERSION", "lua/*")
 
 
 def manifest_path(vendor=None):

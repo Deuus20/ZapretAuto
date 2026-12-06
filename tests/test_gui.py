@@ -4,7 +4,7 @@ import time
 import pytest
 from helpers import _close, _gui
 
-from app import diag, dns, gamewatch, lists, paths, settings, sharedb, tester, updater, whitelist, zapret2
+from app import diag, dns, gamewatch, lists, paths, settings, sharedb, tester, updater, whitelist
 
 
 def test_gui_smoke(tmp_path, monkeypatch):
@@ -500,24 +500,6 @@ def test_gui_dns_runs_one_change_at_a_time(tmp_path, monkeypatch):
     finally:
         _close(app, w)
 
-def test_gui_zapret2_waits_for_the_download(tmp_path, monkeypatch):
-    """Первая загрузка zapret2: галочка ждёт, второе переключение не оставляет настройку и движок разными."""
-    app, w = _gui(tmp_path, monkeypatch)
-    calls: list = []
-    try:
-        monkeypatch.setattr(w, "_run", lambda fn, done, line=None: calls.append((fn, done)))
-        monkeypatch.setattr(zapret2, "installed", lambda: False)
-        monkeypatch.setattr(zapret2, "install", lambda log: True)
-        monkeypatch.setattr(w, "start_runner", lambda: True)
-        w.set_zapret2(True)
-        assert len(calls) == 1 and not w.cb["zapret2"].isEnabled() and w._zapret2_busy
-        w.set_zapret2(False)  # пока идёт загрузка, переключение не применяется
-        assert len(calls) == 1
-        calls[0][1](True)
-        assert w.cb["zapret2"].isEnabled() and not w._zapret2_busy
-    finally:
-        _close(app, w)
-
 def test_mix_counter_and_reset():
     """Внизу микса видно, сколько групп заменено, и замены можно сбросить одной кнопкой."""
     pytest.importorskip("PySide6")
@@ -990,41 +972,6 @@ def test_gui_zapret_update_keeps_working_strategy(tmp_path, monkeypatch):
         w.deleteLater()
         app.processEvents()
 
-def test_gui_zapret2_toggle(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-
-    app, w = _gui(tmp_path, monkeypatch)
-    try:
-        started, shown = [], []
-        monkeypatch.setattr(w, "start_runner", lambda: started.append(tester.chosen_strategy().name) or True)
-        monkeypatch.setattr(w, "_run", lambda fn, done, line=None: done(fn(lambda m: None)))
-        monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: shown.append(a[2])))
-        monkeypatch.setattr(zapret2, "install", lambda log: False)          # download failed
-        w._expect_running = True
-        w.cb["zapret2"].setChecked(True)
-        assert not w.cb["zapret2"].isChecked() and not settings.load_settings()["zapret2"] and "zapret2" in w.error
-        assert started == ["ALT8"]                                           # stays on the normal engine
-        monkeypatch.setattr(zapret2, "install", lambda log: True)
-        monkeypatch.setattr(zapret2, "installed", lambda: True)
-        w.error = ""
-        w.cb["zapret2"].setChecked(True)
-        assert started[-1] == zapret2.NAME and w.describe() == zapret2.NAME
-        w.refresh()
-        assert not w.combo.isEnabled()                                       # list of winws strategies is moot
-        w.show()
-        w.autopick()
-        assert shown and "zapret2" in shown[-1] and not w.busy               # no pointless 2-4 min pick
-        w._health_fails = 1
-        monkeypatch.setattr(tester, "quick_check", lambda light=False, speed=False: {"Discord": False, "YouTube": True})
-        w.runner.proc = type("P", (), {"poll": lambda self: None})()          # looks running
-        w._health()
-        assert not w.busy and w._health_fails == 0
-        # zapret2 не справился: приложение само вернулось к обычному движку
-        assert not w.cb["zapret2"].isChecked() and settings.load_settings()["zapret2"] is False
-        assert started[-1] == "ALT8" and w.combo.isEnabled()
-    finally:
-        _close(app, w)
-
 def test_gui_diag_finds_whitelist(tmp_path, monkeypatch):
     """Белые списки диагностика находит сама: отдельной кнопки больше нет."""
     app, w = _gui(tmp_path, monkeypatch)
@@ -1091,7 +1038,7 @@ def test_gui_repairs_windivert_service_then_gives_the_reboot_advice(tmp_path, mo
         from app import diag
         from app import runner as runner_mod
         monkeypatch.setattr(runner_mod, "last_output",
-                            lambda lines=20: "windivert: error opening filter: The service cannot be started, "
+                            lambda lines=20, engine="zapret1": "windivert: error opening filter: The service cannot be started, "
                                              "either because it is disabled")
         calls = []
         monkeypatch.setattr(diag, "repair_windivert",

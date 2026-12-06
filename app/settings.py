@@ -12,7 +12,8 @@ _cache: tuple[float, dict] | None = None
 # a fresh install (no settings.json yet) starts with these: games are watched and their traffic goes through
 # the bypass, the app comes up with Windows, full settings are shown. main.py calls first_run() at start.
 FIRST_RUN = {"game_watch": True, "game_capture": True, "game_tcp": True, "game_udp": True, "autostart": True,
-             "show_advanced": True}
+             "show_advanced": True, "engine": "zapret1"}
+ENGINE_KEYS = {"zapret1": "strategy_zapret1", "flowseal2": "strategy_flowseal2"}
 def _file():
     return paths.DATA / "settings.json"
 def load_settings(strict: bool = False) -> dict:
@@ -44,6 +45,20 @@ def load_settings(strict: bool = False) -> dict:
             return {}
         _cache = (m, d)
         return copy.deepcopy(d)
+def _write(d: dict) -> None:
+    """Write the whole dict; caller holds _lock. Used by save_settings and migration (which deletes keys)."""
+    global _cache
+    p = _file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(d, indent=1, ensure_ascii=False, default=list))
+        f.flush()
+        os.fsync(f.fileno())  # a power cut right after the rename must not leave an empty file
+    os.replace(tmp, p)
+    _cache = None
+
+
 def save_settings(**kw) -> None:
     global _cache
     with _lock:
@@ -55,15 +70,7 @@ def save_settings(**kw) -> None:
                 if attempt == 4:
                     raise
                 time.sleep(0.2)
-        p = _file()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(d, indent=1, ensure_ascii=False, default=list))
-            f.flush()
-            os.fsync(f.fileno())  # a power cut right after the rename must not leave an empty file
-        os.replace(tmp, p)
-        _cache = None
+        _write(d)
 def first_run() -> bool:
     """Write FIRST_RUN if there are no settings yet (fresh install). True if it did."""
     with _lock:
@@ -71,3 +78,24 @@ def first_run() -> bool:
             return False
         save_settings(**FIRST_RUN)
         return True
+
+
+def migrate() -> None:
+    """Привести старые настройки к выбору движка: strategy -> strategy_zapret1, убрать zapret2."""
+    with _lock:
+        d = load_settings()
+        if not d:
+            return
+        changed = False
+        if d.get("engine") not in ENGINE_KEYS:
+            d["engine"] = "zapret1"
+            changed = True
+        if "strategy" in d and "strategy_zapret1" not in d:
+            d["strategy_zapret1"] = d["strategy"]
+            changed = True
+        for dead in ("zapret2", "zapret2_auto"):
+            if dead in d:
+                d.pop(dead)
+                changed = True
+        if changed:
+            _write(d)

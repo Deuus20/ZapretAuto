@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import paths
+from app import engine as enginemod
+from app import engine2, paths
 from app.gui.shared import (
     AUTO,
     ROOT,
@@ -248,10 +249,109 @@ class ActionsMixin(WindowBase):
         self._update_list_count()
         self.log(f"сохранён {p.name}")
 
+    # ---------- engine selection ----------
+    def on_engine_choice(self, _i: int = 0):
+        """Кнопка рядом с выбором: установить 2.0.0 или переключиться на выбранный движок."""
+        if not hasattr(self, "engine_combo"):
+            return
+        want = self.engine_combo.currentData()
+        self.btn_engine.setText("Установить 2.0.0" if want == enginemod.FLOWSEAL2 and not engine2.installed()
+                                else "Переключить")
+
+    def _engine_action(self):
+        if not hasattr(self, "engine_combo"):
+            return
+        want = self.engine_combo.currentData()
+        if want == enginemod.FLOWSEAL2 and not engine2.installed():
+            self.install_engine2()
+        else:
+            self.switch_engine(want)
+
+    def _sync_engine_ui(self):
+        if not hasattr(self, "engine_combo"):
+            return
+        i = self.engine_combo.findData(self.engine)
+        self.engine_combo.blockSignals(True)
+        self.engine_combo.setCurrentIndex(max(i, 0))
+        self.engine_combo.blockSignals(False)
+        if self.engine == enginemod.FLOWSEAL2 and not engine2.installed():
+            self.lbl_engine.setText("2.0.0 не установлен, нажмите «Установить 2.0.0»")
+        else:
+            self.lbl_engine.setText(f"Версия {enginemod.version(self.engine)}")
+        self.on_engine_choice()
+
+    def install_engine2(self):
+        """Скачать Flowseal 2.0.0 в data/engines/flowseal2, не трогая vendor/zapret."""
+        if self._engine_busy:
+            return
+        self._engine_busy = True
+        self.btn_engine.setEnabled(False)
+        self.lbl_engine.setText("Скачиваю Flowseal 2.0.0…")
+        was = engine2.version()
+        def done(ok):
+            self._engine_busy = False
+            self.btn_engine.setEnabled(True)
+            self._sync_engine_ui()
+            if not ok:
+                self.lbl_engine.setText("Не удалось установить 2.0.0, подробности в журнале")
+                if self.isVisible():
+                    QMessageBox.warning(self, "Движок", "Не удалось скачать Flowseal 2.0.0. "
+                                        "Подробности в разделе «Журнал».")
+                return
+            self.settings = tester.load_settings()
+            now = engine2.version()
+            self.log(f"Flowseal {now or '2.x'} установлен рядом со старым движком")
+            if self.engine == enginemod.FLOWSEAL2:
+                if now != was:  # новая версия: обход надо перезапустить на ней
+                    if self.runner.running:
+                        self.start_runner()
+                    self.refresh()
+                return
+            if QMessageBox.question(self, "Движок", "Flowseal 2.0.0 установлен. Включить его сейчас?\n\n"
+                                   "Обход перезапустится, соединения на несколько секунд прервутся.") \
+                    == QMessageBox.StandardButton.Yes:
+                self.switch_engine(enginemod.FLOWSEAL2)
+        self._run(lambda log: engine2.install(log), done)
+
+    def switch_engine(self, engine: str):
+        """Переключить движок: остановить старый, сохранить его стратегию, запустить новый."""
+        engine = enginemod.normalize(engine)
+        if engine == self.engine:
+            self._sync_engine_ui()
+            return
+        if self.busy or self._diag_running or self._fix_busy:
+            self._sync_engine_ui()
+            return
+        if engine == enginemod.FLOWSEAL2 and not engine2.installed():
+            self.install_engine2()
+            return
+        if self.runner.running or self._expect_running:
+            if QMessageBox.question(self, "Движок", f"Переключить на {enginemod.title(engine)}?\n\n"
+                                   "Обход перезапустится, соединения на несколько секунд прервутся.") \
+                    != QMessageBox.StandardButton.Yes:
+                self._sync_engine_ui()
+                return
+        old = self.engine
+        old_choice = self.settings.get("strategy") or {}
+        new_choice = self.settings.get(enginemod.STRATEGY_KEYS[engine]) or {}
+        was = self.runner.running or self._expect_running
+        self._expect_running = False
+        self.runner.stop()
+        self.save(engine=engine, **{enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice})
+        self.settings = tester.load_settings()
+        self.engine = engine
+        self.runner = enginemod.runner(engine)
+        self.reload_strategies()
+        self._sync_engine_ui()
+        self.log(f"движок: {enginemod.title(engine)} {enginemod.version(engine)}")
+        if was or new_choice:
+            self.start_runner()
+        self.refresh()
+
     def start_runner(self):
         if self.busy:
             return False
-        s = tester.chosen_strategy()
+        s = tester.chosen_strategy(self.engine)
         if not s:
             self.error = "Стратегия не выбрана, нажмите «Подобрать лучшую стратегию»."
             self.refresh()
@@ -364,7 +464,7 @@ class ActionsMixin(WindowBase):
             if all(core):
                 self._health_fails = 0
                 self._telegram_hint(res)
-                if not getattr(self, "_net_remembered", False) and not self._zapret2_on():
+                if not getattr(self, "_net_remembered", False) and self.engine == enginemod.ZAPRET1:
                     self._net_remembered = True  # works here: remember it for this ISP (once per network)
                     c = self.settings.get("strategy")
                     if c:
@@ -374,10 +474,6 @@ class ActionsMixin(WindowBase):
             bad = ", ".join(k for k, v in res.items() if not v)
             self.log(f"проверка: не работает {bad} ({self._health_fails}/2)")
             self._next_health = time.time() + 60  # re-check soon
-            if self._health_fails >= 2 and self._zapret2_on():
-                self._health_fails = 0  # a pick would test winws strategies: not what runs now
-                self._zapret2_revert(bad)
-                return
             if self._health_fails >= 2 and self.settings.get("auto_repick", True):
                 self._health_fails = 0
                 if self._game_running():
@@ -414,57 +510,13 @@ class ActionsMixin(WindowBase):
                 self.log(msg)
         self._run(lambda log: tester.telegram_ws_alive(), done)
 
-    def _zapret2_revert(self, bad: str):
-        """zapret2 не справился: вернуться к обычному движку и сохранённой стратегии этой сети."""
-        from app import zapret2
-        if zapret2.decide(2, True, self.settings.get("zapret2_auto", True),
-                          self.settings.get("last_zapret2_switch", 0)) != "revert":
-            self.log(f"режим zapret2: не работает {bad}, но движок меняю не чаще раза в 6 часов")
-            return
-        if not self.settings.get("strategy"):
-            self.log(f"zapret2: не работает {bad}, а вернуть не на что: нажмите «Подобрать заново»")
-            return
-        self.save(zapret2=False, last_zapret2_switch=time.time())
-        self.cb["zapret2"].blockSignals(True)
-        self.cb["zapret2"].setChecked(False)
-        self.cb["zapret2"].blockSignals(False)
-        self.log(f"zapret2 не справился ({bad}), возвращаюсь к обычному обходу")
-        self.notify("zapret2 не справился, вернул обычный обход.")
-        self.start_runner()
-        self.refresh()
-
-    def _zapret2_offer(self) -> bool:
-        """Подбор не нашёл рабочую стратегию: другой движок может. В первый раз спрашиваем, дальше решаем сами."""
-        from app import zapret2
-        if not self.settings.get("zapret2_auto", True) or self._zapret2_on():
-            return False
-        if zapret2.decide(2, False, True, self.settings.get("last_zapret2_switch", 0)) != "install":
-            self.log("движок не меняю: недавно уже переключал (не чаще раза в 6 часов)")
-            return False
-        if not self.settings.get("zapret2_asked"):
-            self.save(zapret2_asked=True)
-            box = QMessageBox(self)
-            box.setWindowTitle("Не помогло автоматически")
-            box.setText("Подбор не нашёл рабочую стратегию. Попробовать движок zapret2?\n\n"
-                        "Он подбирает стратегию для каждого сайта сам. При первом включении скачается около 4 МБ, "
-                        "файлы проверяются по контрольным суммам.")
-            yes = box.addButton("Попробовать zapret2", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("Остаться на обычном обходе", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            if box.clickedButton() is not yes:
-                self.save(zapret2_auto=False)
-                self.log("zapret2 сам включать не буду, можно включить вручную в «Дополнительно»")
-                return False
-        self.save(last_zapret2_switch=time.time())
-        self._expect_running = True
-        self.set_zapret2(True)
-        return True
-
     def _network_changed(self):
         """Another ISP (ASN): switch to the strategy picked there before, without a pick. An unknown ISP may be
         re-picked at once if checks fail (the 6 h pause between automatic picks is for one network)."""
         if tester.vpn_active():
             return
+        if self.engine != enginemod.ZAPRET1:
+            return  # запомненные сети и общая база посчитаны для стратегий 1.x
         from app import sharedb
         def done(who):
             if not who or who[0] == self.settings.get("net_asn"):
@@ -478,7 +530,7 @@ class ActionsMixin(WindowBase):
                 self.log(f"новая сеть: {who[1]} ({who[0]}), если что-то не откроется, подберу стратегию для неё")
                 return
             self._new_net = False
-            if mem["choice"] == self.settings.get("strategy") or self.busy or self._zapret2_on():
+            if mem["choice"] == self.settings.get("strategy") or self.busy:
                 return
             self.save(strategy=mem["choice"], auto_choice=mem["choice"])
             self.log(f"сеть {who[1]}: включаю стратегию, подобранную для неё раньше")
@@ -537,7 +589,7 @@ class ActionsMixin(WindowBase):
             self._crashes = [t for t in self._crashes if now - t < 600] + [now]
             if len(self._crashes) <= 3:
                 from app import runner as runner_mod
-                out = runner_mod.last_output()
+                out = runner_mod.last_output(engine=self.engine)
                 if runner_mod.windivert_service_error(out):  # драйвер не стартует: починка важнее перезапуска
                     self._repair_windivert()
                 else:
@@ -810,15 +862,17 @@ class ActionsMixin(WindowBase):
         self.refresh()
 
     def reload_strategies(self):
-        """Перечитать список: после добавления своего пресета он должен появиться сразу, без перезапуска."""
+        """Перечитать список активного движка: после добавления пресета он должен появиться сразу."""
         cur = self.combo.currentText()
-        names = [s.name for s in strategies.load_all()]
+        names = [s.name for s in enginemod.strategies_for(self.engine)]
         self.combo.blockSignals(True)
         self.combo.clear()
         self.combo.addItem(AUTO)
         self.combo.addItems(names)
         self.combo.setCurrentIndex(max(self.combo.findText(cur), 0))
         self.combo.blockSignals(False)
+        if not names and self.engine == enginemod.FLOWSEAL2:
+            self.log("у Flowseal 2.0.0 нет разобранных стратегий: проверьте установку движка")
         base = (self.settings.get("strategy") or {}).get("base")
         if base and base not in names:  # файл пресета удалили мимо приложения: ссылка на него мертва
             self.save(strategy={})
@@ -827,6 +881,10 @@ class ActionsMixin(WindowBase):
     def add_preset(self):
         """Свой general*.bat: файл не выполняется, а проверяется и копируется в data/presets."""
         if self.busy:
+            return
+        if self.engine == enginemod.FLOWSEAL2:
+            QMessageBox.information(self, "Свой пресет", "Пресеты формата 1.x несовместимы с Flowseal 2.0.0. "
+                                    "Для нового движка используйте встроенные стратегии.")
             return
         path, _ = QFileDialog.getOpenFileName(self, "Свой пресет стратегии", "", "Пресеты zapret (*.bat)")
         if not path:
@@ -954,8 +1012,6 @@ class ActionsMixin(WindowBase):
         elif key == "telegram":
             from app import lists
             self._run(lambda log: lists.set_telegram(v, log), lambda _: None)  # winws reloads the file itself
-        elif key == "zapret2":
-            self.set_zapret2(v)
         elif key == "game_capture":
             if self.watcher:
                 self.watcher.set_capture(v)
@@ -968,13 +1024,6 @@ class ActionsMixin(WindowBase):
             self.start_runner()
         elif key == "games_web_bypass" and self.watcher:
             self.watcher.refresh_lists()  # ipset-exclude-games.txt: winws re-reads it live
-
-    def _zapret2_on(self) -> bool:
-        """zapret2 mode is what runs (or would run): enabled and its files are in place."""
-        if not self.settings.get("zapret2"):
-            return False
-        from app import zapret2
-        return zapret2.installed()
 
     def on_ports(self, proto: str):
         """Save the game filter ports; a bad value is shown in red and not applied."""
@@ -991,34 +1040,6 @@ class ActionsMixin(WindowBase):
         self.log(f"порты игр {proto.upper()}: {text or 'по умолчанию'}")
         if self.runner.running and not self.busy and self._game_flags()[0 if proto == "tcp" else 1]:
             self.start_runner()  # the filter ports are fixed at start
-
-    def set_zapret2(self, on: bool):
-        """Switch the engine: download winws2 on first use, then restart the bypass with it (or back)."""
-        from app import zapret2
-        if self._zapret2_busy:
-            return  # первая загрузка уже идёт: второе переключение оставило бы настройку и движок разными
-        def switched(ok):
-            if not ok:
-                self.error = "Не удалось скачать zapret2, подробности в журнале."
-                self.cb["zapret2"].blockSignals(True)
-                self.cb["zapret2"].setChecked(False)
-                self.cb["zapret2"].blockSignals(False)
-                self.save(zapret2=False)
-            self.log("режим zapret2 " + ("включён: стратегии переключаются сами для каждого сайта" if on and ok
-                                         else "выключен"))
-            if self.runner.running or self._expect_running:
-                self.start_runner()
-            self.refresh()
-        if on and not zapret2.installed():
-            self._zapret2_busy = True
-            self.cb["zapret2"].setEnabled(False)  # галочка ждёт загрузки: иначе она включит и выключит движок
-            def installed(ok):
-                self._zapret2_busy = False
-                self.cb["zapret2"].setEnabled(True)
-                switched(ok)
-            self._run(lambda log: zapret2.install(log), installed)
-        else:
-            switched(True)
 
     @staticmethod
     def autostart_command() -> list[str]:
@@ -1059,13 +1080,6 @@ class ActionsMixin(WindowBase):
     def autopick(self, *_):
         if self.busy or self._diag_running or self._fix_busy:
             return
-        if self._zapret2_on():  # the pick tests winws strategies: it would not change anything in zapret2 mode
-            self.log("режим zapret2: стратегии переключаются сами, подбор не нужен")
-            if self.isVisible():
-                QMessageBox.information(self, "ZapretAuto", "Включён режим zapret2: он сам переключает стратегии для "
-                                        "каждого сайта, подбор не нужен. Чтобы подобрать стратегию обычным способом, "
-                                        "выключите «zapret2 (эксперимент)» в разделе «Дополнительно».")
-            return
         vpn = tester.vpn_active()
         if vpn:
             from app import vpn as vpnmod
@@ -1099,7 +1113,8 @@ class ActionsMixin(WindowBase):
                 self.progress.setValue(self.progress.maximum() - 2)
         self._cancel, self._cancellable = False, True
         ignore = bool(getattr(self, "_pick_ignore", False) or self.settings.get("pick_ignore_dns", False))
-        self._run(lambda log: tester.auto_pick(log, stop=lambda: self._cancel, ignore_dns=ignore),
+        self._run(lambda log: tester.auto_pick(log, stop=lambda: self._cancel, ignore_dns=ignore,
+                                               engine=self.engine),
                   self._autopick_done, line)
 
     def _autopick_done(self, res):
@@ -1107,6 +1122,8 @@ class ActionsMixin(WindowBase):
         before = (self.settings.get("strategy") or {})
         self.settings = tester.load_settings()
         after = self.settings.get("strategy") or {}
+        if after:  # запомнить выбор именно для этого движка: при переключении он вернётся
+            self.save(**{enginemod.STRATEGY_KEYS[self.engine]: after})
         if res and after != before:
             stats.record("switch", to=after.get("base", "?") + (" + микс" if after.get("picks") else ""))
         cancelled = self._cancel
@@ -1164,9 +1181,7 @@ class ActionsMixin(WindowBase):
         self._run(lambda log: whitelist.check(), done)
 
     def _no_pick_fallback(self):
-        """Another engine may cope where no winws strategy did; otherwise offer a report."""
-        if self._zapret2_offer():
-            return  # set_zapret2 restarts the bypass itself
+        """Nothing worked: offer a report (the other engine is chosen in the settings)."""
         if self.settings.get("strategy"):
             self.start_runner()
         self._offer_failed_report()
@@ -1187,7 +1202,7 @@ class ActionsMixin(WindowBase):
                 self.notify(self.error)
                 self.refresh()
         from app import runner as runner_mod
-        out = runner_mod.last_output()
+        out = runner_mod.last_output(engine=self.engine)
         if out:
             self.log("вывод обхода:\n" + out)  # winws' own words go to the log/report
         if runner_mod.windivert_service_error(out):  # служба драйвера: чиним и повторяем запуск

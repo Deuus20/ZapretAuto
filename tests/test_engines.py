@@ -1,0 +1,169 @@
+"""Выбор движка: 1.10.4 остаётся, 2.0.0 ставится рядом; разбор, argv, логи, миграция настроек."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app import engine, engine2, paths, runner, settings, strategies2, updater
+
+
+def _engine_root(tmp_path: Path) -> Path:
+    root = tmp_path / "engine2"
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "winws2.exe").write_bytes(b"")
+    (root / "lua").mkdir()
+    for name in ("zapret-lib.lua", "blobs.lua", "wssize-compensate.lua", "wssize-retry.lua"):
+        (root / "lua" / name).write_text("", encoding="utf-8")
+    (root / "utils").mkdir()
+    (root / "utils" / "youtube_ws.enabled").write_text("mode=ws-disorder\n", encoding="utf-8")
+    (root / "lists").mkdir()
+    return root
+
+
+def _bat(*extra: str) -> str:
+    return ('@echo off\n"%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% '
+            '--wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^\n'
+            '--lua-init=@"%LUA%zapret-lib.lua" ^\n'
+            '--template=i ^\n'
+            '--ipset-exclude="%LISTS%ipset-exclude.txt" ^\n'
+            '--new ^\n'
+            '%YoutubeWSProfile% ^\n'
+            '--name="Domain TLS" --filter-tcp=443 --hostlist="%LISTS%list-google.txt" ^\n'
+            '--payload=tls_client_hello --lua-desync=multisplit:pos=1 '
+            + " ".join(extra) + "\n")
+
+
+def test_engine2_parser_and_argv(tmp_path, monkeypatch):
+    root = _engine_root(tmp_path)
+    monkeypatch.setattr(engine2, "root", lambda: root)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    (tmp_path / "lists").mkdir()
+    src = tmp_path / "general.bat"
+    src.write_text(_bat('--ipset="%LISTS%ipset-all.txt" --new'), encoding="utf-8")
+    s = strategies2.parse_bat(src)
+    argv = s.argv(game_tcp=True, game_udp=True)
+    assert argv[0].endswith("winws2.exe")
+    assert any(a.startswith("--wf-tcp-out=80,443,1024-1934,1936-65535") for a in argv)
+    assert not any(a.startswith(("--wf-tcp=", "--wf-udp=")) for a in argv)
+    assert any("zapret-lib.lua" in a for a in argv)
+    assert any(a.startswith("--name=GooglevideoWS") for a in argv)  # %YoutubeWSProfile%
+    assert any("ipset-games.txt" in a for a in argv)  # профиль ipset-all
+    assert any("ipset-exclude-vpn.txt" in a for a in argv)
+    assert not [a for a in argv if "%" in a]
+
+
+def test_engine2_youtube_ws_can_be_disabled(tmp_path, monkeypatch):
+    root = _engine_root(tmp_path)
+    (root / "utils" / "youtube_ws.enabled").write_text("mode=disabled\n", encoding="utf-8")
+    monkeypatch.setattr(engine2, "root", lambda: root)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    src = tmp_path / "general.bat"
+    src.write_text(_bat(), encoding="utf-8")
+    argv = strategies2.parse_bat(src).argv()
+    assert not any("wssize-compensate.lua" in a for a in argv)
+    assert not any("GooglevideoWS" in a for a in argv)
+
+
+def test_settings_migration_moves_strategy_and_drops_zapret2(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    settings._cache = None
+    settings.save_settings(strategy={"base": "ALT8", "picks": {}}, zapret2=True, zapret2_auto=True)
+    settings.migrate()
+    got = settings.load_settings()
+    assert got["engine"] == "zapret1"
+    assert got["strategy_zapret1"] == {"base": "ALT8", "picks": {}}
+    assert "zapret2" not in got and "zapret2_auto" not in got
+
+
+def test_updater_refuses_flowseal_2(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater, "latest_release", lambda: ("2.0.0", "https://github.com/x/y.zip", "0" * 64))
+    with pytest.raises(RuntimeError, match="другой движок"):
+        updater.update(log=lambda _m: None, vendor=tmp_path)
+
+
+class _FakeProc:
+    def __init__(self, argv, **kw):
+        self.argv = argv
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+def test_runner_engine2_has_its_own_log_and_no_uncapture(tmp_path, monkeypatch):
+    root = _engine_root(tmp_path)
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    monkeypatch.setattr(paths, "sync_lists", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "kill_strays", lambda exe: None)
+    monkeypatch.setattr(runner, "slim", lambda argv: (_ for _ in ()).throw(AssertionError("slim for 2.0.0")))
+    monkeypatch.setattr(runner, "uncapture", lambda argv, ips: (_ for _ in ()).throw(AssertionError("uncapture")))
+    monkeypatch.setattr(runner.vpn, "write_exclude", lambda: set())
+    monkeypatch.setattr(runner.subprocess, "Popen", _FakeProc)
+    proc = SimpleNamespace(argv=[str(root / "bin" / "winws2.exe"), "--x"])
+    strategy = SimpleNamespace(argv=lambda *a, **k: proc.argv)
+    r = runner.Runner("flowseal2")
+    r.start(strategy)
+    assert r.proc is not None
+    assert (tmp_path / "logs" / "winws2.log").exists()
+    r.stop()
+    assert not (tmp_path / "logs" / "winws.log").exists()
+
+
+def test_engine_registry_defaults():
+    assert engine.normalize(None) == engine.ZAPRET1
+    assert engine.normalize("unknown") == engine.ZAPRET1
+    assert engine.STRATEGY_KEYS[engine.FLOWSEAL2] == "strategy_flowseal2"
+
+
+def test_engine2_finds_and_validates_its_root(tmp_path):
+    root = _engine_root(tmp_path)
+    (root / "general.bat").write_text("", encoding="utf-8")
+    assert engine2._find_root(tmp_path) == root
+    engine2._validate(root)
+
+
+def test_engine2_list_sync_keeps_full_ipset(tmp_path, monkeypatch):
+    """В 2.0.0 ipset-all.txt это заглушка: полный список из .backup, существующий не затираем."""
+    monkeypatch.setattr(paths, "VENDOR", tmp_path / "vendor")
+    (tmp_path / "vendor" / "lists").mkdir(parents=True)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    (tmp_path / "lists").mkdir()
+    full = "10.0.0.0/8\n" * 1000
+    (tmp_path / "lists" / "ipset-all.txt").write_text(full, encoding="utf-8")
+    src = tmp_path / "engine" / "lists"
+    src.mkdir(parents=True)
+    (src / "ipset-all.txt").write_text("203.0.113.113/32\n", encoding="utf-8")
+    paths.sync_lists(src)
+    assert (tmp_path / "lists" / "ipset-all.txt").read_text(encoding="utf-8") == full
+    (tmp_path / "lists" / "ipset-all.txt").unlink()
+    (src / "ipset-all.txt.backup").write_text(full, encoding="utf-8")
+    paths.sync_lists(src)
+    assert (tmp_path / "lists" / "ipset-all.txt").read_text(encoding="utf-8") == full
+
+
+def test_gui_engine_switch_keeps_each_strategy(tmp_path, monkeypatch):
+    from helpers import _close, _gui
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    app, w = _gui(tmp_path, monkeypatch)
+    started = []
+    monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)
+    try:
+        assert w.engine == engine.ZAPRET1
+        w.switch_engine(engine.FLOWSEAL2)
+        assert w.engine == engine.FLOWSEAL2
+        assert settings.load_settings()["engine"] == engine.FLOWSEAL2
+        assert settings.load_settings()["strategy_zapret1"]["base"] == "ALT8"
+        w.switch_engine(engine.ZAPRET1)
+        assert w.engine == engine.ZAPRET1
+        assert settings.load_settings()["strategy"]["base"] == "ALT8"
+        assert started  # вернулись на сохранённую стратегию и запустили её
+    finally:
+        _close(app, w)

@@ -30,12 +30,12 @@ def _fake_pick_env(monkeypatch, tmp_path, baseline_ok, vpn=None, bind=None):
     (tmp_path / "lists").mkdir(exist_ok=True)
     settings._cache = None
     targets = [tester.Target(f"T{i}", f"https://t{i}.example") for i in range(10)]
-    monkeypatch.setattr(tester, "load_targets", lambda: targets)
+    monkeypatch.setattr(tester, "load_targets", lambda *a, **k: targets)
     monkeypatch.setattr(tester, "probe_all",
                         lambda ts: {t.key: (0.1 if i < baseline_ok else None) for i, t in enumerate(ts)})
     monkeypatch.setattr(tester, "vpn_active", lambda: vpn)
     monkeypatch.setattr(vpnmod, "bind_ip", lambda: bind)
-    monkeypatch.setattr(paths, "sync_lists", lambda: None)
+    monkeypatch.setattr(paths, "sync_lists", lambda *a, **k: None)
     from app import diag
     monkeypatch.setattr(diag, "dns_poisoned", lambda: [])  # keep tests offline
     from app import sharedb

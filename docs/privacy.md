@@ -48,10 +48,12 @@ issue на GitHub (от вашего аккаунта, публично). Сод
 (`raw.githubusercontent.com`) и записывает его в `C:\Windows\System32\drivers\etc\hosts` отдельным блоком
 между строками «ZapretAuto: адреса от Flowseal». Кнопка «Убрать» и удаление программы стирают этот блок.
 
-## Режим zapret2
+## Второй движок Flowseal 2.x
 
-При первом включении программа скачивает файлы winws2 с `raw.githubusercontent.com`
-(репозиторий [bol-van/zapret-win-bundle](https://github.com/bol-van/zapret-win-bundle)): обычный HTTPS-запрос.
+Если включить Flowseal 2.0.0 в «Настройках» → «Движок», программа скачивает его zip с `github.com`
+(репозиторий [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)): обычный
+HTTPS-запрос. Архив проверяется по sha256 из релиза и распаковывается в `data/engines/flowseal2`; старый
+движок и его файлы не меняются.
 
 ## Отчёт об ошибке
 

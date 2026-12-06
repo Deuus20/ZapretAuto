@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
+from app import engine as enginemod
+from app import engine2
 from app.gui.shared import tester, updater
 
 from .window_base import WindowBase
@@ -77,6 +79,20 @@ class UpdatesMixin(WindowBase):
             self._run(lambda log: updater.app_update(log), done)
 
     def on_update_checked(self, tag, newer):
+        if self.engine == enginemod.FLOWSEAL2:
+            cur = engine2.version()
+            newer2 = bool(tag) and (not cur or updater.is_newer(tag, cur))
+            self._show_upd("zapret", "Flowseal 2.x: " + (
+                f"{cur or 'не установлен'}, есть {tag}" if newer2 else
+                f"{cur or 'не установлен'}, последняя версия" if tag else "не удалось проверить"))
+            self._auto_check = False  # 2.x ставится только вручную, пока движок новый
+            return
+        if tag and updater.major(tag) >= 2 and self.engine == enginemod.ZAPRET1:
+            self._auto_check = False
+            self._show_upd("zapret", f"zapret: {tag} это другой движок (winws2), включите его в «Настройках» → "
+                                     "«Движок»")
+            self.log(f"zapret {tag}: это Flowseal 2.x, отдельный движок; старый остаётся на 1.10.4")
+            return
         self.log(f"zapret {tag}: " + ("есть обновление" if newer else "последняя версия") if tag else "zapret: проверить обновления не удалось")
         self._show_upd("zapret", "zapret: " + ("не удалось проверить" if not tag else
                                               f"есть версия {tag}, нажмите «Обновить»" if newer and not self._auto_check
@@ -90,6 +106,9 @@ class UpdatesMixin(WindowBase):
 
     def do_update(self, auto: bool):
         if not updater or self.busy:
+            return
+        if self.engine == enginemod.FLOWSEAL2:  # 2.x обновляется в свою папку, vendor не трогаем
+            self.install_engine2()
             return
         was = self.runner.running
         self.busy = True

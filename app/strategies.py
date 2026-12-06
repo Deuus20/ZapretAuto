@@ -124,7 +124,7 @@ class Profile:
         extra = self.opt("filter-l7") + self.opt("hostlist-domains")
         return ":".join([proto, ports, "+".join(lists + extra) or "any"])
 class StrategyLike(Protocol):
-    """Что нужно от стратегии остальным: имя, профили и argv(). Реализуют Strategy и zapret2.Strategy2."""
+    """Что нужно от стратегии остальным: имя, профили и argv(). Реализуют Strategy и strategies2.Strategy2."""
     name: str
     profiles: list
     def argv(self, game_tcp: bool = False, game_udp: bool = False, auto_hostlist: bool = False) -> list[str]: ...

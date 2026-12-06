@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
+from app import engine as enginemod
 from app import logs, stats
 from app.gui.shared import AUTO, COLORS, UPDATE_EVERY, Bridge, Pages, app_icon, gamewatch, q, style, tester, updater  # noqa: F401
 from app.gui.sitecheck import _site_check, _with_direct_path  # noqa: F401
@@ -21,7 +22,9 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         self.setWindowTitle("ZapretAuto")
         self.resize(900, 620)
         self.setMinimumSize(880, 520)
-        self.runner = Runner()
+        self.settings = tester.load_settings()
+        self.engine = enginemod.normalize(self.settings.get("engine"))
+        self.runner = Runner(self.engine)
         self.watcher = None
         self.busy = False
         self._cancel = False  # set by «Отменить» during a pick
@@ -43,13 +46,12 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         self._fix_buttons = {}
         self._fix_cells = {}
         self._dns_busy = False
-        self._zapret2_busy = False
+        self._engine_busy = False
         self.bridge = Bridge()
         self.bridge.log.connect(self.log)
         self.bridge.games_changed.connect(self.on_games_changed)
         self.bridge.update_checked.connect(self.on_update_checked)
         self.bridge.app_checked.connect(self.on_app_checked)
-        self.settings = tester.load_settings()
         self._build()
         self._tray()
         self.refresh()
@@ -108,12 +110,6 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         ("telegram", "Telegram (эксперимент)",
          "Добавить подсети Telegram в обход. Помогает не всем провайдерам: при блокировке по IP нужен прокси или VPN.",
          False, "adv"),
-        ("zapret2", "zapret2 (эксперимент)",
-         "Новый движок: если сайт начинает блокироваться, обход сам переключает для него другую стратегию, "
-         "без перезапуска и подбора. При первом включении скачивается ~4 МБ.", False, "adv"),
-        ("zapret2_auto", "Переключать движок самому",
-         "Если обычный обход перестал работать и подбор не нашёл ни одной рабочей стратегии, программа предложит "
-         "включить zapret2, а потом делает это сама. Не чаще раза в 6 часов.", True, "adv"),
     ]
     # ---------- diagnostics / lists ----------
     def _tray(self):
@@ -155,7 +151,7 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
     # ---------- helpers ----------
     def log(self, text: str):
         self.logbox.appendPlainText(time.strftime("%H:%M:%S ") + text)
-        if not text.startswith(("gamewatch:", "zapret2: скачиваю", "вывод обхода:")):  # карточка: события для
+        if not text.startswith(("gamewatch:", "вывод обхода:")):  # карточка: события для
             first = text.splitlines()[0].strip() if text else ""  # людей, а вывод winws - только в журнал
             if first:
                 self._recent = (getattr(self, "_recent", []) + [time.strftime("%H:%M ") + first])[-8:]
@@ -227,6 +223,13 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         if not autostart:
             self.log("ZAPRET_NO_AUTOSTART: автозапуск отключён")
             return
+        if not enginemod.installed(self.engine):
+            self.log(f"движок {enginemod.title(self.engine)} не установлен, включаю Flowseal 1.10.4")
+            self.engine = enginemod.ZAPRET1
+            self.runner = enginemod.runner(self.engine)
+            self.save(engine=self.engine,
+                      strategy=self.settings.get(enginemod.STRATEGY_KEYS[self.engine]) or {})
+            self.reload_strategies()
         self._next_update_check = time.time() + UPDATE_EVERY
         if self.settings.get("auto_update", True) and updater:
             if not self._update_deferred(time.time()):  # deferred: the timer retries in 10 min

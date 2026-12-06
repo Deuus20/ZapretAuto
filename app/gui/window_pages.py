@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app import engine as enginemod
 from app import paths
 from app.gui.shared import (
     AUTO,
@@ -356,6 +357,38 @@ class PagesMixin(WindowBase):
             sw.toggled.connect(lambda v, k=key: self.on_check(k, v))
             self.cb[key] = sw
             groups[sec].addWidget(SettingRow(title, text, sw))
+        # выбор движка: 1.10.4 остаётся рядом, 2.0.0 ставится отдельно и включается вручную
+        lbl_engine = q(QLabel("Движок"), objectName="section")
+        ebox = q(QFrame(), objectName="group")
+        el = QVBoxLayout(ebox)
+        el.setContentsMargins(16, 14, 16, 16)
+        el.setSpacing(8)
+        self.engine_combo = fit_combo(QComboBox())
+        self.engine_combo.setToolTip("Какой обход запускать. 1.10.4 стабильный, 2.0.0 новый (winws2 + Lua). "
+                                     "Переключение перезапускает обход.")
+        for e in enginemod.ENGINES:
+            suffix = "winws2 + Lua" if e == enginemod.FLOWSEAL2 else "winws"
+            self.engine_combo.addItem(f"{enginemod.TITLES[e]} ({suffix})", e)
+        idx = self.engine_combo.findData(self.engine)
+        self.engine_combo.setCurrentIndex(max(idx, 0))
+        self.engine_combo.currentIndexChanged.connect(lambda _i: self.on_engine_choice())
+        el.addWidget(InputRow("Движок", "1.10.4 и 2.0.0 не работают одновременно. Вернуться можно в любой момент.",
+                              self.engine_combo, width=320))
+        self.lbl_engine = q(QLabel(), objectName="muted", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        el.addWidget(self.lbl_engine)
+        erow = QHBoxLayout()
+        erow.setSpacing(8)
+        self.btn_engine = q(QPushButton("Переключить"), objectName="primary")
+        self.btn_engine.clicked.connect(self._engine_action)
+        self.btn_engine.setToolTip("Переключить движок. 2.0.0 сначала скачается в data/engines/flowseal2")
+        erow.addWidget(self.btn_engine)
+        erow.addStretch()
+        el.addLayout(erow)
+        at = bl.indexOf(self.btn_adv)  # движок сразу после «Основного», до длинного «Дополнительно»
+        if at < 0:
+            at = bl.count()
+        bl.insertWidget(at, lbl_engine)
+        bl.insertWidget(at + 1, ebox)
         self.ports = {}
         for proto, default in (("tcp", strategies.GAME_TCP), ("udp", strategies.GAME_UDP)):
             e = q(QLineEdit(s.get(f"game_ports_{proto}") or ""), placeholderText=default)
@@ -645,9 +678,6 @@ class PagesMixin(WindowBase):
 
     def describe(self) -> str:
         """Коротко: «комбинация ALT8+FTAA+ALT11». Полные имена и группы - в describe_full()."""
-        if self._zapret2_on():
-            from app import zapret2
-            return zapret2.NAME
         c = self.settings.get("strategy")
         if not c:
             return "не выбрана"
@@ -658,8 +688,6 @@ class PagesMixin(WindowBase):
 
     def describe_full(self) -> str:
         """Полные имена и группы для подсказки: «комбинация ALT8 + FAKE TLS AUTO ALT (Google)»."""
-        if self._zapret2_on():  # у zapret2 своих стратегий нет: та же строка, что и в статусе
-            return self.describe()
         c = self.settings.get("strategy") or {}
         if not c.get("picks"):
             return self.describe()
@@ -718,8 +746,6 @@ class PagesMixin(WindowBase):
         locked = self.busy or self._diag_running or self._fix_busy  # проверка или исправление: обход не трогаем
         for w in (self.btn_toggle, self.combo, self.box_settings, self.btn_check_access, self.btn_site):
             w.setEnabled(not locked)
-        if self._zapret2_on():  # zapret2 picks strategies per site itself: the winws list does not apply
-            self.combo.setEnabled(False)
         self.btn_toggle.set_state(state)
         self.act_toggle.setText("Выключить" if run else "Включить")
         self.btn_auto.setEnabled(not locked)
@@ -729,6 +755,7 @@ class PagesMixin(WindowBase):
         if self.combo.currentIndex() != idx:
             self.combo.setCurrentIndex(idx)
         self._sync_diag_controls()  # во время подбора или исправления кнопки диагностики не нажимаются
+        self._sync_engine_ui()
 
     def fill_games(self):
         games = self.watcher.games() if self.watcher else {}

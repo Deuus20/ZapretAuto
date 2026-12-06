@@ -80,6 +80,7 @@ def main() -> int:
     from app import logs, settings, vendorcheck
     logs.setup()
     settings.first_run()  # fresh install: games watched, autostart on, full settings shown
+    settings.migrate()  # old settings: strategy -> strategy_zapret1, remove the old zapret2 mode
     try:
         bad = vendorcheck.ensure()  # bin/winws.exe и драйвер сверяются с манифестом: подмену видно в журнале
     except Exception as e:  # noqa: BLE001, занятый settings.json не должен мешать запуску

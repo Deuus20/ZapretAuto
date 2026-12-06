@@ -260,15 +260,28 @@ USER_LISTS = {
 # (Shift+Tab overlay and friends would not open with the bypass on).
 VALVE_NETS = ("103.10.124.0/23", "103.28.54.0/23", "146.66.152.0/21", "155.133.224.0/19", "162.254.192.0/21",
               "185.25.180.0/22", "205.196.6.0/24")
-def sync_lists() -> None:
-    """Copy upstream lists into data/lists, keeping user-owned files."""
+def sync_lists(src: Path | None = None) -> None:
+    """Copy upstream lists into data/lists, keeping user-owned files. src: vendor or a 2.x engine lists dir."""
+    vendor_lists = VENDOR / "lists"
+    src = src or vendor_lists
     LISTS.mkdir(parents=True, exist_ok=True)
     PRESETS.mkdir(parents=True, exist_ok=True)
-    for f in (VENDOR / "lists").iterdir():
-        if f.is_file() and f.name not in USER_LISTS:
-            if f.name == "ipset-all.txt" and (LISTS / "ipset-all.txt.custom").exists():
+    for f in src.iterdir():
+        if not f.is_file() or f.name in USER_LISTS:
+            continue
+        source, name = f, f.name
+        if f.name == "ipset-all.txt":
+            if (LISTS / "ipset-all.txt.custom").exists():
                 continue
-            shutil.copy2(f, LISTS / f.name)
+            dst = LISTS / "ipset-all.txt"
+            # 2.0.0 ships an 18-byte stub and the real list in .backup: never replace a full list with it
+            if src != vendor_lists and f.stat().st_size < 4096:
+                backup = src / "ipset-all.txt.backup"
+                if backup.is_file() and backup.stat().st_size > f.stat().st_size:
+                    source = backup
+                elif dst.exists() and dst.stat().st_size > f.stat().st_size:
+                    continue
+        shutil.copy2(source, LISTS / name)
     for name, default in USER_LISTS.items():
         p = LISTS / name
         if not p.exists():

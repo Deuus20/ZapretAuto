@@ -39,11 +39,21 @@ def _sha256(f: Path) -> str:
 def latest_release() -> tuple[str, str, str | None]:
     """(tag, zip url, sha256 from GitHub's asset digest or None)."""
     j = get_json(f"https://api.github.com/repos/{REPO}/releases/latest")
+    return _release_asset(j)
+
+
+def release_by_tag(tag: str) -> tuple[str, str, str | None]:
+    """Конкретный релиз Flowseal (нужен, чтобы переустановить 1.10.4, когда latest уже 2.x)."""
+    j = get_json(f"https://api.github.com/repos/{REPO}/releases/tags/{tag.lstrip('vV')}")
+    return _release_asset(j)
+
+
+def _release_asset(j: dict) -> tuple[str, str, str | None]:
     for a in j.get("assets", []):
         if a.get("name", "").lower().endswith(".zip"):
             dig = a.get("digest") or ""
             return j["tag_name"], a["browser_download_url"], dig[7:].lower() if dig.startswith("sha256:") else None
-    raise RuntimeError("no .zip asset in latest release")
+    raise RuntimeError("no .zip asset in release")
 def _key(v: str):
     v = v.strip().lstrip("vV")
     m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", v)
@@ -56,6 +66,12 @@ def _key(v: str):
 def is_newer(a: str, b: str) -> bool:
     """True if version a is newer than b."""
     return _key(a) > _key(b)
+
+
+def major(tag: str) -> int:
+    """Первая цифра версии: 1.x это winws.exe, 2.x это winws2.exe и другой движок."""
+    m = re.match(r"^v?(\d+)", (tag or "").strip())
+    return int(m.group(1)) if m else 0
 def _find_root(base: Path) -> Path | None:
     for exe in base.rglob("winws.exe"):
         if exe.parent.name.lower() == "bin":
@@ -111,6 +127,12 @@ def update(log=print, before_replace=None, vendor: Path = paths.VENDOR, force=Fa
     if not TAG_RE.match(tag):
         raise RuntimeError(f"bad release tag: {tag!r}")
     cur = current_version(vendor)
+    if major(tag) >= 2:  # winws2, Lua and another strategy format: it is a separate engine, not an update
+        if force and major(cur) != 2:  # reinstall the installed 1.x (or 1.10.4 if vendor is missing)
+            tag, url, digest = release_by_tag(cur if major(cur) == 1 else "1.10.4")
+        else:
+            raise RuntimeError(f"Flowseal {tag} это другой движок (winws2). Включите его в «Настройках» → "
+                               "«Движок», старый движок остаётся на 1.10.4")
     if not force and not is_newer(tag, cur):
         log(f"zapret актуален ({cur})")
         return False

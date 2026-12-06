@@ -22,6 +22,8 @@ class WindowBase(QWidget):
     _deferred_since: Any
     _diag_rows: Any
     _diag_running: Any
+    _engine_busy: Any
+    _engine_action: Any
     _fix_busy: Any
     _expect_running: Any
     _game_flags: Any
@@ -62,7 +64,6 @@ class WindowBase(QWidget):
     _vpn_was: Any
     _wd_repaired_at: Any
     _workers: Any
-    _zapret2_on: Any
     act_toggle: Any
     activateWindow: Any
     add_game: Any
@@ -81,8 +82,10 @@ class WindowBase(QWidget):
     btn_check: Any
     btn_check_access: Any
     btn_diag: Any
+    btn_engine: Any
     btn_fix_all: Any
     _sync_diag_controls: Any
+    _sync_engine_ui: Any
     btn_dns: Any
     btn_dns_provider: Any
     btn_desc_help: Any
@@ -113,6 +116,8 @@ class WindowBase(QWidget):
     dns_mode_changed: Any
     dns_restore: Any
     do_update: Any
+    engine: Any
+    engine_combo: Any
     error: Any
     exclude_app: Any
     fill_games: Any
@@ -123,7 +128,9 @@ class WindowBase(QWidget):
     games_empty: Any
     hide: Any
     ignore_game: Any
+    install_engine2: Any
     isVisible: Any
+    lbl_engine: Any
     lbl_games: Any
     lbl_isp: Any
     lbl_list_count: Any
@@ -141,6 +148,7 @@ class WindowBase(QWidget):
     notify: Any
     on_app_checked: Any
     on_check: Any
+    on_engine_choice: Any
     on_combo: Any
     on_diag_done: Any
     on_games_changed: Any
@@ -187,6 +195,7 @@ class WindowBase(QWidget):
     show_games_menu: Any
     show_strategy_help: Any
     start_runner: Any
+    switch_engine: Any
     start_watcher: Any
     status: Any
     stop_watcher: Any

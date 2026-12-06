@@ -206,6 +206,21 @@ def run_checks(fresh: bool = False) -> list[dict]:
     _svc_cache = None
     res = []
     procs = _procs()
+    from . import engine as enginemod
+    from .settings import load_settings
+    e = enginemod.normalize(load_settings().get("engine"))
+    engine_ok = enginemod.installed(e)
+    detail = f"{enginemod.title(e)}, версия {enginemod.version(e)}"
+    if e == enginemod.FLOWSEAL2 and engine_ok:
+        from . import engine2
+        try:
+            bad_engine = vendorcheck.ensure(engine2.root())
+        except OSError:
+            bad_engine = None
+        if bad_engine:
+            engine_ok = False
+            detail += "; файлы не совпадают с манифестом"
+    res.append(_item("Движок", "ok" if engine_ok else "err", detail))
     env = _env()  # один вызов PowerShell на службы, timestamps и DoH
     st = _svc_status("BFE")
     res.append(_item("Base Filtering Engine", "ok" if st == "Running" else "err",
