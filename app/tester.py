@@ -348,7 +348,10 @@ def score(res: dict[str, float | None]) -> tuple[int, float]:
     return len(ok), -(sum(ok) / len(ok) if ok else 99)
 def test_strategy(runner: Runner, s: strategies.StrategyLike, targets, warmup: float = WARMUP) -> dict | None:
     try:
-        runner.start(s, auto_hostlist=load_settings().get("auto_hostlist", True))  # test what will run
+        try:
+            runner.start(s, auto_hostlist=load_settings().get("auto_hostlist", True))  # test what will run
+        except Exception:  # noqa: BLE001 (one broken mix/strategy must not abort the whole pick)
+            return None
         time.sleep(warmup)
         if not runner.running:
             return None
@@ -556,15 +559,19 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
         return {}
     picks = {}
     mixed = None
-    if engine == enginemod.ZAPRET1:  # 2.0.0 has no profile mixing: choose the best whole strategy
-        for g in set(groups.values()):
-            keys = [k for k, v in groups.items() if v == g]
-            winner = max(tested.values(), key=lambda s: score({k: results[s.name][k] for k in keys}))
-            w_ok = score({k: results[winner.name][k] for k in keys})[0]
-            b_ok = score({k: results[best.name][k] for k in keys})[0]
-            if w_ok > b_ok:  # single runs are noisy: swap a profile only for a real gain on that group
-                picks[g] = winner.name
-        mixed = strategies.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
+    for g in set(groups.values()):
+        keys = [k for k, v in groups.items() if v == g]
+        winner = max(tested.values(), key=lambda s: score({k: results[s.name][k] for k in keys}))
+        w_ok = score({k: results[winner.name][k] for k in keys})[0]
+        b_ok = score({k: results[best.name][k] for k in keys})[0]
+        if w_ok > b_ok:  # single runs are noisy: swap a profile only for a real gain on that group
+            picks[g] = winner.name
+    if picks and (engine == enginemod.ZAPRET1 or load_settings().get("mix_flowseal2", True)):
+        if engine == enginemod.ZAPRET1:
+            mixed = strategies.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
+        else:
+            from . import strategies2
+            mixed = strategies2.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
     # single runs are noisy: re-test finalists several times and sum successes
     finalists = sorted(tested.values(), key=lambda s: score(results[s.name]), reverse=True)[:3] + \
         ([mixed] if mixed else [])
@@ -572,11 +579,16 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
     if current:  # the working strategy competes too: switching has a cost, so it must be clearly beaten
         by = {s.name: s for s in all_s}
         try:
+            if current["base"] not in by:
+                raise KeyError(current["base"])
             if engine == enginemod.ZAPRET1:
                 cur_s = (strategies.mix("current", {g: by[x] for g, x in current["picks"].items()}, by[current["base"]])
                          if current.get("picks") else strategies.mix("current", {}, by[current["base"]]))
             else:
-                cur_s = by.get(current["base"])
+                from . import strategies2
+                cur_s = (strategies2.mix("current", {g: by[x] for g, x in current["picks"].items() if x in by},
+                                         by[current["base"]])
+                         if current.get("picks") else by[current["base"]])
             if cur_s:
                 finalists.append(cur_s)
         except KeyError:  # strategy vanished after a zapret update
@@ -599,7 +611,7 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
         choice: dict = current
     else:
         choice = ({"base": best.name, "picks": picks}
-                  if (win == "mix" and engine == enginemod.ZAPRET1) else {"base": win, "picks": {}})
+                  if win == "mix" else {"base": win, "picks": {}})
     paths.DATA.mkdir(exist_ok=True)
     (paths.DATA / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     save_settings(strategy=choice, auto_choice=choice,  # auto_choice: what «Авто» in the GUI switches back to
@@ -630,7 +642,11 @@ def chosen_strategy(engine: str | None = None) -> strategies.StrategyLike | None
         return None
     if eng == enginemod.FLOWSEAL2:
         from . import strategies2
-        return {s.name: s for s in strategies2.load_all()}.get(c["base"])
+        by = {s.name: s for s in strategies2.load_all()}
+        base = by.get(c["base"])
+        if base and c.get("picks"):
+            return strategies2.mix("mix", {g: by[n] for g, n in c["picks"].items() if n in by}, base)
+        return base
     by = {s.name: s for s in strategies.load_all()}
     base = by.get(c["base"])
     if base and c.get("picks"):

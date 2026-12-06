@@ -124,6 +124,48 @@ class Strategy2:
         return out
 
 
+def _merge_wf(a: str, b: str) -> str:
+    """Объединить порты захвата: профиль из другой стратегии может требовать своих."""
+    if not a or a == GAME_OFF:
+        return b or a
+    if not b or b == GAME_OFF:
+        return a
+    parts: list[str] = []
+    for value in (a, b):
+        for part in value.split(","):
+            part = part.strip()
+            if part and part not in parts:
+                parts.append(part)
+    return ",".join(parts)
+
+
+def mix(name: str, picks: dict[str, Strategy2], base: Strategy2) -> Strategy2:
+    """Собрать 2.0.0 из base, заменив уникальные профили групп на профили из picks[group].
+
+    Профили шаблонов (--template) и группы, которые встречаются несколько раз, не трогаем:
+    иначе winws2 получает два --template=i или два одинаковых blob. Это эвристика, поэтому
+    результат всё равно проверяется через winws2 --dry-run."""
+    profiles: list[Profile] = []
+    wf_tcp, wf_udp = base.wf_tcp, base.wf_udp
+    base_count: dict[str, int] = {}
+    for p in base.profiles:
+        base_count[p.group] = base_count.get(p.group, 0) + 1
+    for p in base.profiles:
+        src = picks.get(p.group)
+        candidates = [q for q in src.profiles if q.group == p.group] if src else []
+        alt = None
+        if (base_count[p.group] == 1 and len(candidates) == 1
+                and not any(a.startswith("--template=") for a in p.args)
+                and not any(a.startswith("--template=") for a in candidates[0].args)):
+            alt = candidates[0]
+        if alt is not None and src is not None:
+            wf_tcp, wf_udp = _merge_wf(wf_tcp, src.wf_tcp), _merge_wf(wf_udp, src.wf_udp)
+            profiles.append(alt)
+        else:
+            profiles.append(p)
+    return Strategy2(name, wf_tcp, wf_udp, profiles)
+
+
 def parse_bat(path: Path) -> Strategy2:
     text = path.read_text(encoding="utf-8", errors="replace")
     text = re.sub(r"\^\s*\r?\n", " ", text)

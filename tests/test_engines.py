@@ -5,6 +5,17 @@ from types import SimpleNamespace
 import pytest
 
 from app import engine, engine2, paths, runner, settings, strategies2, updater
+from app.strategies import Profile
+
+
+def test_engine2_mix_replaces_a_group_and_merges_capture_ports():
+    a = strategies2.Strategy2("a", "443", "443", [Profile(["--filter-tcp=443", "--hostlist=list-google.txt",
+                                                         "--lua-desync=first"])])
+    b = strategies2.Strategy2("b", "443,8443", "443", [Profile(["--filter-tcp=443", "--hostlist=list-google.txt",
+                                                               "--lua-desync=second"])])
+    m = strategies2.mix("mix", {a.profiles[0].group: b}, a)
+    assert m.profiles[0].args[-1] == "--lua-desync=second"
+    assert "8443" in m.wf_tcp and m.wf_udp == "443"
 
 
 def _engine_root(tmp_path: Path) -> Path:
