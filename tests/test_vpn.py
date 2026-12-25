@@ -10,6 +10,7 @@ def test_vpn_route_parsing(monkeypatch):
     monkeypatch.setattr(vpn, "_routes", lambda: rows)
     monkeypatch.setattr(vpn, "_adapter_of", lambda ip: "Ethernet" if ip == "192.168.1.70" else "AmneziaVPN")
     monkeypatch.setattr(vpn.psutil, "net_connections", lambda kind: [])
+    monkeypatch.setattr(vpn, "running_vpn_procs", lambda: ["AmneziaVPN.exe"])
     assert vpn.server_ips() == {"45.132.253.182"}
     monkeypatch.setattr(vpn, "_direct_blocked", lambda ip: False)
     assert vpn.bind_ip() == "192.168.1.70"
@@ -22,6 +23,14 @@ def test_vpn_route_parsing(monkeypatch):
     monkeypatch.setattr(tester, "vpn_active", lambda: None)
     assert tester.quick_check() == {}  # offline: nothing to check
     assert vpn.VPN_RE.search("AmneziaVPN") and not vpn.VPN_RE.search("Laptop LAN")
+
+
+def test_server_ips_does_not_enumerate_connections_without_vpn_process(monkeypatch):
+    monkeypatch.setattr(vpn, "_routes", lambda: [("45.132.253.182", "255.255.255.255", "192.168.1.1", "192.168.1.70")])
+    monkeypatch.setattr(vpn, "running_vpn_procs", lambda: [])
+    monkeypatch.setattr(vpn.psutil, "net_connections",
+                        lambda kind: (_ for _ in ()).throw(AssertionError("лишний перебор соединений")))
+    assert vpn.server_ips() == {"45.132.253.182"}
 
 def test_vpn_exclude_file(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "LISTS", tmp_path)

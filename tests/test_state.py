@@ -69,6 +69,21 @@ def test_stats_bad_encoding_is_tolerated(tmp_path, monkeypatch):
     assert stats.summary() == {"days": 7, "checks": 0, "ok_pct": None, "repicks": 0, "last_repick": None,
                                "crashes": 0, "ipset": 0, "uptime_h": 0.0, "switches": []}
 
+
+def test_sync_lists_does_not_recopy_unchanged_files(tmp_path, monkeypatch):
+    import shutil
+    vendor = tmp_path / "vendor"
+    (vendor / "lists").mkdir(parents=True)
+    (vendor / "lists" / "list-general.txt").write_text("example.com\n", encoding="utf-8")
+    monkeypatch.setattr(paths, "VENDOR", vendor)
+    calls = []
+    real = shutil.copy2
+    monkeypatch.setattr(shutil, "copy2", lambda a, b: calls.append((a, b)) or real(a, b))
+    paths.sync_lists()
+    first = len(calls)
+    paths.sync_lists()
+    assert first >= 1 and len(calls) == first  # неизменённый список второй раз не копируется
+
 def test_user_domain_add_remove(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "LISTS", tmp_path)
     (tmp_path / "list-general-user.txt").write_text("# Never leave this file empty\ndomain.example.abc", encoding="utf-8")

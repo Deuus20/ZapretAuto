@@ -1299,6 +1299,19 @@ def test_gui_check_blocks_dangerous_actions_until_done(tmp_path, monkeypatch):
     finally:
         _close(app, w)
 
+
+def test_gui_unsaved_list_edits_ask_before_switching(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    app, w = _gui(tmp_path, monkeypatch)
+    try:
+        w.list_edit.setPlainText("draft.example\n")
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.No))
+        w.list_combo.setCurrentIndex(1)
+        assert w.list_combo.currentIndex() == 0
+        assert "draft.example" in w.list_edit.toPlainText()
+    finally:
+        _close(app, w)
+
 def test_gui_follows_windows_theme(tmp_path, monkeypatch):
     from app.gui import style
     app, w = _gui(tmp_path, monkeypatch)

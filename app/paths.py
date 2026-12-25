@@ -305,7 +305,16 @@ def sync_lists(src: Path | None = None) -> None:
                     source = backup
                 elif dst.exists() and dst.stat().st_size > f.stat().st_size:
                     continue
-        shutil.copy2(source, LISTS / name)
+        dst = LISTS / name
+        try:
+            s, d = source.stat(), dst.stat()
+        except OSError:
+            shutil.copy2(source, dst)
+        else:
+            # copy2 переносит mtime источника: совпали размер и время - файл уже тот же.
+            # Иначе каждый запуск стратегии в подборе заново копировал бы весь ipset.
+            if s.st_size != d.st_size or s.st_mtime_ns != d.st_mtime_ns:
+                shutil.copy2(source, dst)
     for name, default in USER_LISTS.items():
         p = LISTS / name
         if not p.exists():

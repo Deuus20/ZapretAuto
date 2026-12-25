@@ -47,17 +47,17 @@ def server_ips() -> set[str]:
     for their server) plus remote addresses of known VPN processes."""
     ips = {d for d, mask, gw, _ in _routes()
            if mask == "255.255.255.255" and re.match(r"^\d", gw) and not d.startswith(("127.", "224.", "255."))}
-    try:
-        for c in psutil.net_connections("inet"):
-            if c.raddr and c.pid:
-                try:
-                    name = psutil.Process(c.pid).name().lower()
-                except psutil.Error:
-                    continue
-                if is_vpn_proc(name):
+    if running_vpn_procs():  # без VPN-процесса не перебираем все соединения машины
+        pids: set[int] = set()
+        try:
+            for p in psutil.process_iter(["name", "pid"]):
+                if is_vpn_proc(p.info["name"] or ""):
+                    pids.add(p.pid)
+            for c in psutil.net_connections("inet"):
+                if c.raddr and c.pid in pids:
                     ips.add(c.raddr.ip)
-    except psutil.Error:
-        pass
+        except psutil.Error:
+            pass
     return {i for i in ips if ":" not in i}
 def write_exclude() -> set[str]:
     """data/lists/ipset-exclude-vpn.txt: every profile skips these, so winws never touches VPN tunnels."""

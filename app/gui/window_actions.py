@@ -225,16 +225,33 @@ class ActionsMixin(WindowBase):
         self.lbl_list_count.setText(f"Записей: {n}")
 
     def load_list(self, *_):
-        if self.list_combo.currentData() == "apps_exclude":
-            self.list_edit.setPlainText("".join(x + "\n" for x in self.settings.get("apps_exclude", [])))
+        key = self.list_combo.currentData()
+        old_key = getattr(self, "_list_key", None)
+        if (old_key is not None and key != old_key
+                and self.list_edit.toPlainText() != getattr(self, "_list_loaded", "")):
+            if QMessageBox.question(
+                    self, "Списки", "В списке есть несохранённые изменения. Переключиться без сохранения?") \
+                    != QMessageBox.StandardButton.Yes:
+                i = self.list_combo.findData(old_key)
+                if i >= 0:
+                    self.list_combo.blockSignals(True)
+                    self.list_combo.setCurrentIndex(i)
+                    self.list_combo.blockSignals(False)
+                return
+        if key == "apps_exclude":
+            text = "".join(x + "\n" for x in self.settings.get("apps_exclude", []))
+            self.list_edit.setPlainText(text)
+            self._list_key, self._list_loaded = key, text
             self._update_list_count()
             return
-        p = lists.user_list_paths()[self.list_combo.currentData()]
+        p = lists.user_list_paths()[key]
         try:
-            self.list_edit.setPlainText(p.read_text(encoding="utf-8"))
+            text = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             self.log(f"список {p.name} не прочитан: файл занят или в другой кодировке")
-            self.list_edit.setPlainText("")
+            text = ""
+        self.list_edit.setPlainText(text)
+        self._list_key, self._list_loaded = key, text
         self._update_list_count()
 
     def save_list(self):
@@ -242,6 +259,8 @@ class ActionsMixin(WindowBase):
             apps = sorted({ln.strip().lower() for ln in self.list_edit.toPlainText().splitlines()
                            if ln.strip().lower().endswith(".exe")})
             self.save(apps_exclude=apps)
+            self._list_key = "apps_exclude"
+            self._list_loaded = self.list_edit.toPlainText()
             self._update_list_count()
             self.log("сохранён список программ, которые обход не трогает")
             return
@@ -262,6 +281,8 @@ class ActionsMixin(WindowBase):
                                 "Текст остался в редакторе — исправьте причину и сохраните снова.")
             return
         self._update_list_count()
+        self._list_key = self.list_combo.currentData()
+        self._list_loaded = self.list_edit.toPlainText()
         self.log(f"сохранён {p.name}")
 
     # ---------- engine selection ----------
