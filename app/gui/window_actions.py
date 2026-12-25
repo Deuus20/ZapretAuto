@@ -52,6 +52,11 @@ if TYPE_CHECKING:
 ROLLBACK_MIN_DELAY = 300  # через сколько минут после удачного подбора проверяем новую стратегию
 
 class ActionsMixin(WindowBase):
+    def _locked_for_actions(self) -> bool:
+        """Идёт операция, которая не должна пересекаться с переключением/подбором/DNS/обновлением."""
+        return bool(self.busy or self._diag_running or self._fix_busy or self._dns_busy
+                    or getattr(self, "_app_updating", False))
+
     def notify(self, text: str):
         """Уведомление в трее; отключается галочкой «Уведомления»."""
         if self.settings.get("notifications", True):
@@ -59,7 +64,7 @@ class ActionsMixin(WindowBase):
 
     def run_diag(self):
         """Сначала обычные проверки, потом белые списки: их видно только без обхода, его выключаем на 5-10 с."""
-        if self.busy or self._diag_running or self._fix_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return  # второе нажатие «Найти проблемы» только смешало бы два прогона
         self._diag_running = True
         self.btn_diag.setText("Проверка...")
@@ -312,7 +317,7 @@ class ActionsMixin(WindowBase):
         if engine == self.engine:
             self._sync_engine_ui()
             return
-        if self.busy or self._diag_running or self._fix_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             self._sync_engine_ui()
             return
         if engine == enginemod.FLOWSEAL2 and not engine2.installed():
@@ -358,7 +363,7 @@ class ActionsMixin(WindowBase):
         self.refresh()
 
     def start_runner(self):
-        if self.busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return False
         self._check_note = ""  # старый результат ручной проверки не должен висеть после нового запуска
         s = tester.chosen_strategy(self.engine)
@@ -501,7 +506,8 @@ class ActionsMixin(WindowBase):
     def _health(self):
         """Background check of key services; two failed checks in a row -> re-pick automatically.
         Once an hour a short YouTube sample is added: the site may open while video is throttled."""
-        if self._health_running or self.busy or not self.runner.running:
+        if (self._health_running or self._locked_for_actions() or getattr(self, "_check_running", False)
+                or not self.runner.running):
             return
         speed = time.time() - getattr(self, "_last_speed_check", 0) > 3600
         if speed:
@@ -738,7 +744,7 @@ class ActionsMixin(WindowBase):
         return w
 
     def check_access(self, notify: bool = False):
-        if self.busy:
+        if self._locked_for_actions():
             return  # подбор/обновление останавливает обход: проверка увидит его выключенным и соврёт
         if self._diag_running or self._fix_busy:
             return  # проверка доступа во время диагностики видит выключенный обход и врёт
@@ -785,7 +791,7 @@ class ActionsMixin(WindowBase):
 
     def dns_apply(self):
         """Проверить и поставить DNS: авто-подбор лучшего, популярный из списка или свой."""
-        if self.busy or self._dns_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return  # второе нажатие во время проверки не меняло бы DNS ещё раз
         mode = self.dns_combo.currentData()
         if mode == "provider":
@@ -829,7 +835,7 @@ class ActionsMixin(WindowBase):
 
     def dns_restore(self):
         """Вернуть DNS от провайдера (DHCP)."""
-        if self.busy or self._dns_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return
         self._dns_busy = True
         self.btn_dns.setEnabled(False)
@@ -910,7 +916,7 @@ class ActionsMixin(WindowBase):
                                         for exe, g in self.watcher.games().items()))
 
     def toggle(self):
-        if self.busy or self._diag_running or self._fix_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return  # диагностика на время проверки выключает обход: включение посреди неё испортило бы результат
         self.error = ""
         self._resume_at = 0  # a manual on/off cancels a timed pause
@@ -1272,7 +1278,7 @@ class ActionsMixin(WindowBase):
             self.autopick()
 
     def autopick(self, *_):
-        if self.busy or self._diag_running or self._fix_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return
         vpn = tester.vpn_active()
         if vpn:

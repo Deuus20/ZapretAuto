@@ -37,6 +37,7 @@ class WindowBase(QWidget):
     _last_diag: Any
     _last_tick: Any
     _light: Any
+    _locked_for_actions: Any
     _menu: Any
     _net: Any
     _next_health: Any

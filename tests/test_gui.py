@@ -1286,6 +1286,19 @@ def test_gui_log_page_shows_previous_session_tail(tmp_path, monkeypatch):
     finally:
         _close(app, w)
 
+
+def test_gui_check_blocks_dangerous_actions_until_done(tmp_path, monkeypatch):
+    app, w = _gui(tmp_path, monkeypatch)
+    try:
+        w._check_running = True
+        w.refresh()
+        assert not w.btn_toggle.isEnabled() and not w.combo.isEnabled()
+        w._check_running = False
+        w.refresh()
+        assert w.btn_toggle.isEnabled() and w.combo.isEnabled()
+    finally:
+        _close(app, w)
+
 def test_gui_follows_windows_theme(tmp_path, monkeypatch):
     from app.gui import style
     app, w = _gui(tmp_path, monkeypatch)

@@ -868,7 +868,7 @@ class PagesMixin(WindowBase):
             self._tray_tip = tip
             self.tray.setToolTip(tip[:127])  # Windows truncates tray tooltips at 127 chars
         self.btn_toggle.setAccessibleName(title)
-        locked = self.busy or self._diag_running or self._fix_busy  # проверка или исправление: обход не трогаем
+        locked = (self._locked_for_actions() or getattr(self, "_check_running", False))
         for w in (self.btn_toggle, self.combo, self.box_settings, self.btn_check_access, self.btn_site):
             w.setEnabled(not locked)
         self.btn_toggle.set_state(state)

@@ -183,10 +183,10 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
             a = m.addAction(self.combo.itemText(i))
             a.setCheckable(True)
             a.setChecked(i == self.combo.currentIndex())
-            a.setEnabled(not self.busy)  # a pick or an update is running: switching would restart winws mid-way
+            a.setEnabled(not self._locked_for_actions() and not getattr(self, "_check_running", False))
             a.triggered.connect(lambda _=False, i=i: self._tray_strategy(i))
     def _tray_strategy(self, i: int):
-        if self.busy or i == self.combo.currentIndex():
+        if self._locked_for_actions() or getattr(self, "_check_running", False) or i == self.combo.currentIndex():
             return
         self.combo.setCurrentIndex(i)
         self.on_combo(i)
