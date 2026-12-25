@@ -62,6 +62,8 @@ class _SrcAdapter(HTTPAdapter):
         return super().init_poolmanager(*a, **kw)
 class _Enough(Exception):
     """Raised from the curl write callback once enough bytes arrived."""
+class _Deadline(Exception):
+    """Raised when the probe deadline expired: это провал, а не «достаточно байт»."""
 def fetch(url: str, max_bytes: int, deadline: float, h3: bool = False) -> tuple[int, str, int]:
     """Download up to max_bytes; returns (status, final_url, bytes). Uses a Chrome TLS fingerprint
     (curl_cffi) when available: DPI and strategies react to the ClientHello, and browsers/Discord send
@@ -81,7 +83,9 @@ def fetch(url: str, max_bytes: int, deadline: float, h3: bool = False) -> tuple[
         def on_data(data: bytes) -> None:
             nonlocal got
             got += len(data)
-            if got >= max_bytes or time.perf_counter() - t0 > deadline:
+            if time.perf_counter() - t0 > deadline:
+                raise _Deadline
+            if got >= max_bytes:
                 raise _Enough
         kw: dict[str, Any] = {"interface": BIND} if BIND else {}
         if h3:  # QUIC (UDP 443): browsers use it for YouTube/Google, and strategies have separate UDP profiles
@@ -90,6 +94,8 @@ def fetch(url: str, max_bytes: int, deadline: float, h3: bool = False) -> tuple[
             try:
                 r = sess.get(url, timeout=(TIMEOUT, TIMEOUT + deadline), proxies={}, content_callback=on_data, **kw)
                 status, final = r.status_code, str(r.url)
+            except _Deadline:
+                raise
             except _Enough:
                 pass
             except Exception:  # noqa: BLE001
@@ -101,7 +107,9 @@ def fetch(url: str, max_bytes: int, deadline: float, h3: bool = False) -> tuple[
         got = 0
         for chunk in r.iter_content(1 << 14):
             got += len(chunk)
-            if got >= max_bytes or time.perf_counter() - t0 > deadline:
+            if time.perf_counter() - t0 > deadline:
+                raise _Deadline
+            if got >= max_bytes:
                 break
         return r.status_code, r.url, got
 def _get(url: str, **kw):

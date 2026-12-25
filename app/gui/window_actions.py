@@ -360,6 +360,7 @@ class ActionsMixin(WindowBase):
     def start_runner(self):
         if self.busy:
             return False
+        self._check_note = ""  # старый результат ручной проверки не должен висеть после нового запуска
         s = tester.chosen_strategy(self.engine)
         if not s:
             self.error = "Стратегия не выбрана, нажмите «Подобрать заново»."
@@ -516,6 +517,7 @@ class ActionsMixin(WindowBase):
             self.set_chips(res)
             if all(core):
                 self._health_fails = 0
+                self._check_note = ""
                 self._settle_rollback()
                 self._telegram_hint(res)
                 return
@@ -757,14 +759,16 @@ class ActionsMixin(WindowBase):
                 self.check_access(pending_notify)  # изменения пришли во время прогона: проверяем заново
                 return
             if not res:
-                self.substatus.setText("VPN не пускает трафик мимо себя, проверка невозможна, пока он включён"
-                                       if tester.vpn_active() else "Не удалось проверить")
+                self._check_note = ("VPN не пускает трафик мимо себя, проверка невозможна, пока он включён"
+                                    if tester.vpn_active() else "Не удалось проверить")
+                self.substatus.setText(self._check_note)
                 return
             txt = "   ".join(f"{k} {'✓' if ok else '✗'}" for k, ok in res.items())
             self.set_chips(res)
             self.log("проверка доступа: " + txt)
-            self.substatus.setText("Всё работает" if all(res.values()) else
-                                   "Если что-то ✗, нажмите «Подобрать заново»")
+            self._check_note = "" if all(res.values()) else "Если что-то ✗, нажмите «Подобрать заново»"
+            self._last_check = (time.time(), all(res.values()))
+            self.substatus.setText(self._check_note or "Всё работает")
             if notify:  # asked from the tray menu: answer there too
                 self.notify(txt)
         self._run(lambda log: tester.quick_check(), done)
@@ -916,6 +920,7 @@ class ActionsMixin(WindowBase):
             self.runner.stop()
             stats.record("stop")
             self.set_chips({})
+            self._check_note = ""
             self.log("остановлено")
             self.refresh()
         elif not self.start_runner() and not self.settings.get("strategy"):
@@ -1280,6 +1285,7 @@ class ActionsMixin(WindowBase):
         self._expect_running = False
         self.runner.stop()
         self.busy = True
+        self._check_note = ""
         self.busy_text = "Подбираю стратегию…"
         self.error = ""
         self.refresh()

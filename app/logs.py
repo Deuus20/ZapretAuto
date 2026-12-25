@@ -30,6 +30,21 @@ def setup() -> None:
     threading.excepthook = lambda a: _excepthook(a.exc_type, a.exc_value, a.exc_traceback)
     from . import __version__
     log.info("start ZapretAuto %s, Windows %s", __version__, platform.version())
+
+
+def tail(lines: int = 300) -> str:
+    """Последние строки файла журнала для страницы «Журнал»: после перезапуска история не пропадает.
+
+    Читаем ограниченный хвост (файл ротируется по 1 МБ), ошибки не должны ломать окно."""
+    try:
+        raw = (LOG_DIR / "zapretauto.log").read_bytes()[-300_000:]
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", "replace")
+    rows = text.splitlines()
+    if raw and len(raw) == 300_000 and rows:  # первая строка могла начаться с середины
+        rows = rows[1:]
+    return "\n".join(rows[-lines:])
 def _excepthook(t, v, tb) -> None:
     text = "".join(traceback.format_exception(t, v, tb))
     log.error("unhandled exception:\n%s", text)

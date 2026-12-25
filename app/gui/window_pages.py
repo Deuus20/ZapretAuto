@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import engine as enginemod
-from app import paths
+from app import logs, paths
 from app.gui.shared import (
     AUTO,
     COLORS,
@@ -584,9 +584,32 @@ class PagesMixin(WindowBase):
         self.logbox = q(QPlainTextEdit(), readOnly=True)
         self.logbox.setMaximumBlockCount(5000)  # runs for weeks: keep the widget small
         self.logbox.setPlaceholderText("Пока ничего не записано: программа пишет сюда запуски, проверки и подбор.")
+        old = logs.tail()
+        if old:
+            self.logbox.setPlainText(old)
         lay.addWidget(self.logbox, 1)
+        lrow = QHBoxLayout()
+        lrow.setSpacing(8)
+        b_logs_open = q(QPushButton("Открыть папку журналов"), objectName="text")
+        b_logs_open.setToolTip("Открыть папку с файлами zapretauto.log в проводнике")
+        b_logs_open.clicked.connect(self.open_logs)
+        b_logs_copy = q(QPushButton("Скопировать журнал"), objectName="text")
+        b_logs_copy.setToolTip("Скопировать текст из блока журнала в буфер обмена")
+        b_logs_copy.clicked.connect(self.copy_log)
+        lrow.addWidget(b_logs_open)
+        lrow.addWidget(b_logs_copy)
+        lrow.addStretch()
+        lay.addLayout(lrow)
         self.fill_history()
         return page
+
+    def open_logs(self):
+        logs.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(logs.LOG_DIR))
+
+    def copy_log(self):
+        QApplication.clipboard().setText(self.logbox.toPlainText())
+        self.log("журнал скопирован в буфер обмена")
 
     def fill_history(self):
         """Заполнить список последних подборов. Первый пункт — самый свежий."""
@@ -823,8 +846,12 @@ class PagesMixin(WindowBase):
         if self.error and not self.busy:
             sub = self.error
         elif not self.busy:
-            # две строки в выключенном состоянии: «?» встаёт в конце строки со стратегией, а не у края окна
-            sub = f"Стратегия: {desc}" if run else "Нажмите кнопку, чтобы включить.\nСтратегия: " + desc
+            note = getattr(self, "_check_note", "")
+            if note:
+                sub = note
+            else:
+                # две строки в выключенном состоянии: «?» встаёт в конце строки со стратегией, а не у края окна
+                sub = f"Стратегия: {desc}" if run else "Нажмите кнопку, чтобы включить.\nСтратегия: " + desc
         if sub and self.substatus.text() != sub:
             self.substatus.setText(sub)
         err = "yes" if self.error and not self.busy else "no"

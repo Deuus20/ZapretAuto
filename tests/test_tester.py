@@ -339,6 +339,23 @@ def test_fetch_freeze_after_16k_is_a_failure(monkeypatch):
         tester.fetch("https://x", tester.READ_BYTES, 5)
     assert tester.probe(tester.Target("YouTubeWeb", "https://x")) is None
 
+
+def test_fetch_deadline_is_failure_not_enough_bytes(monkeypatch):
+    import sys
+    import types
+    class Sess:
+        def __init__(self, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url, content_callback, **k):
+            content_callback(b"x" * 10)
+            return types.SimpleNamespace(status_code=200, url=url)
+    fake = types.ModuleType("curl_cffi")
+    fake.requests = types.SimpleNamespace(Session=Sess)
+    monkeypatch.setitem(sys.modules, "curl_cffi", fake)
+    with pytest.raises(tester._Deadline):
+        tester.fetch("https://x", 1000, -1)  # срок истёк: нельзя вернуть успех 200
+
 def test_ipset_hosts_are_scored_for_the_ipset_profile(tmp_path, monkeypatch):
     import socket
     monkeypatch.setattr(paths, "LISTS", tmp_path)

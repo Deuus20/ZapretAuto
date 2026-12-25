@@ -285,6 +285,7 @@ class GameWatcher(threading.Thread):
         self._pid_cache: dict[int, tuple[tuple[str | None, str | None], float]] = {}
         self._pool = ThreadPoolExecutor(4, thread_name_prefix="gamewatch")
         self._flush_lock = threading.Lock()
+        self._persist_lock = threading.Lock()  # снимок и запись settings.json: не дать старому снимку затереть новый
         self._last_restart = 0.0
         self._pinging: set[str] = set()
         self._ping: dict[str, float | None] = {}
@@ -430,6 +431,9 @@ class GameWatcher(threading.Thread):
             self._flush()
         except OSError as e:  # a locked list: the run loop retries; the settings stay as chosen
             self.log(f"gamewatch: списки не обновлены: {e}")
+            if not self._pending_since:
+                self._pending_since = time.time()
+            self._wake.set()
     @staticmethod
     def _add_ip(g: dict, ip: str, now: float) -> bool:
         """Remember a game server (caller holds the lock); True if the ipset must change. A full list drops the
@@ -476,7 +480,7 @@ class GameWatcher(threading.Thread):
             g["ips"].clear()
             g.get("seen", {}).clear()
         self._persist_settings()
-        self._flush()
+        self._refresh()
     def _measure_base(self, ip: str, port: int, exe: str) -> None:
         try:
             ms = self.measure(ip, port)
@@ -728,15 +732,20 @@ class GameWatcher(threading.Thread):
         self._names = (time.time(), names)
         return names
     def _persist_settings(self) -> None:
-        with self._lock:
-            data = {k: {"path": v["path"], "ips": sorted(v["ips"]),
-                        "seen": {ip: int(v.get("seen", {}).get(ip, 0)) for ip in v["ips"]},
-                        **({"sdr": True} if v.get("sdr") else {}),
-                        **({"manual": True} if v.get("manual") else {}),
-                        **({"web": sorted(self._game_web.get(k, ()))} if self._game_web.get(k) else {})}
-                    for k, v in self._games.items()}
-            web = sorted(self._web_nets)
-        save_settings(games=data, games_web=web)
+        with self._persist_lock:
+            with self._lock:
+                data = {k: {"path": v["path"], "ips": sorted(v["ips"]),
+                            "seen": {ip: int(v.get("seen", {}).get(ip, 0)) for ip in v["ips"]},
+                            **({"sdr": True} if v.get("sdr") else {}),
+                            **({"manual": True} if v.get("manual") else {}),
+                            **({"web": sorted(self._game_web.get(k, ()))} if self._game_web.get(k) else {})}
+                        for k, v in self._games.items()}
+                web = sorted(self._web_nets)
+            try:
+                save_settings(games=data, games_web=web)
+            except OSError as e:
+                self._dirty = True  # settings.json занят: run loop повторит, данные не теряем
+                self.log(f"gamewatch: настройки не сохранены: {e}")
     def _render_web(self) -> str:
         """ipset-exclude-games.txt: what the ipset profiles must not touch. Login/web nets of games are
         desynced by default (games_web_bypass): without it the «16 KB» block stalls the very servers that
@@ -813,7 +822,7 @@ class GameWatcher(threading.Thread):
     def refresh_lists(self) -> None:
         """Пересчитать списки сразу, не дожидаясь тика: настройка «Обход сайтов игр» меняет
         ipset-exclude-games.txt, а winws перечитывает его сам."""
-        self._flush()
+        self._refresh()
     def _resolve_known(self) -> None:
         nets = set()
         for host in KNOWN_WEB_HOSTS:

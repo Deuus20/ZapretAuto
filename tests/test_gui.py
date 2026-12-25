@@ -4,7 +4,7 @@ import time
 import pytest
 from helpers import _close, _gui
 
-from app import diag, dns, gamewatch, lists, paths, settings, sharedb, tester, updater, whitelist
+from app import diag, dns, gamewatch, lists, logs, paths, settings, sharedb, tester, updater, whitelist
 
 
 def test_gui_smoke(tmp_path, monkeypatch):
@@ -1263,6 +1263,26 @@ def test_gui_history_shows_why_and_telegram(tmp_path, monkeypatch):
         text = w.hist_detail.text()
         assert "EXP" in text and "38 из 40" in text and "Telegram требует VPN" in text
         assert "OLD" in text
+    finally:
+        _close(app, w)
+
+
+def test_gui_check_error_note_survives_refresh(tmp_path, monkeypatch):
+    app, w = _gui(tmp_path, monkeypatch)
+    try:
+        w._check_note = "VPN не пускает трафик мимо себя"
+        w.refresh()
+        assert "VPN не пускает" in w.substatus.text()
+    finally:
+        _close(app, w)
+
+
+def test_gui_log_page_shows_previous_session_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(logs, "LOG_DIR", tmp_path)
+    (tmp_path / "zapretauto.log").write_text("2026-12-26 01:00:00 INFO старая запись\n", encoding="utf-8")
+    app, w = _gui(tmp_path, monkeypatch)
+    try:
+        assert "старая запись" in w.logbox.toPlainText()
     finally:
         _close(app, w)
 

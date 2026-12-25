@@ -165,6 +165,27 @@ def test_gui_saves_validated_game_profile(tmp_path, monkeypatch):
     finally:
         _close(app, w)
 
+
+def test_refresh_lists_schedules_retry_instead_of_raising(tmp_path, monkeypatch):
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        monkeypatch.setattr(w, "_flush", lambda: (_ for _ in ()).throw(PermissionError("locked")))
+        w.refresh_lists()  # GUI-слот не должен получить traceback
+        assert w._pending_since is not None
+    finally:
+        w.stop()
+
+
+def test_persist_settings_survives_a_locked_file(tmp_path, monkeypatch):
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        monkeypatch.setattr(gamewatch, "save_settings",
+                            lambda **kw: (_ for _ in ()).throw(PermissionError("locked")))
+        w._persist_settings()
+        assert w._dirty is True  # run loop повторит запись
+    finally:
+        w.stop()
+
 def test_gamewatch_capture_off_keeps_servers_out_of_bypass(tmp_path, monkeypatch):
     """«Перехватывать подключения игр» off: servers are still collected, but only to keep them out of the bypass."""
     monkeypatch.setattr(paths, "DATA", tmp_path)
