@@ -45,6 +45,7 @@ class ChecksBox(QFrame):
         lay.setSpacing(0)
         for label in tester.QUICK:
             sw = Switch()
+            sw.setAccessibleName(f"Показывать плашку «{label}»")
             sw.setToolTip(f"Показывать плашку «{label}» в проверке доступа")
             sw.toggled.connect(lambda _v: self._changed())
             self.boxes[label] = sw
@@ -55,6 +56,7 @@ class ChecksBox(QFrame):
         head.addWidget(q(QLabel("Свои адреса"), objectName="rowTitle"))
         head.addStretch()
         add = q(QPushButton("Добавить адрес"), objectName="tonal")
+        add.setAccessibleName("Добавить свой адрес проверки")
         add.setToolTip("Добавить свою проверку: сайт или сервер с портом")
         add.clicked.connect(lambda: self.add_row("site", "", ""))
         head.addWidget(add)
@@ -123,9 +125,12 @@ class ChecksBox(QFrame):
         i = kind_cb.findData(kind)
         kind_cb.setCurrentIndex(max(i, 0))
         kind_cb.setFixedWidth(190)
+        kind_cb.setAccessibleName("Тип проверки")
         addr_edit = QLineEdit(addr)
+        addr_edit.setAccessibleName("Адрес проверки")
         addr_edit.setPlaceholderText("example.com")
         port_edit = QLineEdit(str(port))
+        port_edit.setAccessibleName("Порт проверки")
         port_edit.setPlaceholderText("порт")
         port_edit.setFixedWidth(80)
         rm = q(QPushButton("×"), objectName="text")

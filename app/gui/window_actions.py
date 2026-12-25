@@ -423,6 +423,11 @@ class ActionsMixin(WindowBase):
 
     def save_report(self):
         default = str(Path.home() / "Desktop" / f"ZapretAuto-report-{time.strftime('%Y%m%d-%H%M')}.zip")
+        if QMessageBox.question(
+                self, "Отчёт",
+                "В архив попадут журнал, диагностика, настройки и ваши адреса проверок. "
+                "Не отправляйте его посторонним. Сохранить отчёт?") != QMessageBox.StandardButton.Yes:
+            return
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт", default, "Zip (*.zip)")
         if not path:
             return
