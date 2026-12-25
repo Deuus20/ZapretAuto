@@ -88,7 +88,8 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
          "Когда VPN выключается, Discord остаётся на старых соединениях и висит на «Подключение». "
          "Программа сама перезапустит его, чтобы он заработал через обход.", True, "main"),
         ("autostart", "Запускать вместе с Windows",
-         "ZapretAuto тихо стартует в трее при входе в Windows.", False, "main"),
+         "ZapretAuto тихо стартует в трее при входе в Windows. Для портативной копии в пользовательской папке "
+         "задача с правами администратора не создаётся: установите программу в Program Files.", False, "main"),
         ("notifications", "Уведомления в трее",
          "Всплывающие сообщения в трее: проверки, починка обхода, ошибки. Если выключить, всё останется только "
          "в журнале.", True, "main"),
@@ -113,7 +114,7 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
     # ---------- diagnostics / lists ----------
     def _tray(self):
         self.tray = QSystemTrayIcon(app_icon(COLORS["off"]), self)
-        m = QMenu()
+        m = QMenu(self)  # owned by the window: the tray menu is not a loose top-level object
         self.act_toggle = QAction("Включить", m)
         self.act_toggle.triggered.connect(self.toggle)
         a2 = QAction("Подобрать стратегию", m)
@@ -217,18 +218,20 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
     # ---------- updates ----------
     # ---------- lifecycle ----------
     def startup(self, autostart=True):
-        if self.settings.get("autostart"):
-            self.set_autostart(True)  # refresh the task (adds --tray for older installs)
         if not autostart:
             self.log("ZAPRET_NO_AUTOSTART: автозапуск отключён")
-            return
+            return  # tests and portable runs: never touch the logon task before this early return
+        if self.settings.get("autostart"):
+            self.set_autostart(True)  # refresh the task (adds --tray for older installs)
         if not enginemod.installed(self.engine):
             self.log(f"движок {enginemod.title(self.engine)} не установлен, включаю Flowseal 1.10.4")
             self.engine = enginemod.ZAPRET1
             self.runner = enginemod.runner(self.engine)
             self.save(engine=self.engine, engine_choice_made=True,
                       strategy=self.settings.get(enginemod.STRATEGY_KEYS[self.engine]) or {})
-            self.reload_strategies()
+        # the strategy list is per engine: 2.0.0 must show its own strategies, not the 1.x ones built into the window
+        self.reload_strategies()
+        self._sync_engine_ui()
         self._next_update_check = time.time() + UPDATE_EVERY
         if self.settings.get("auto_update", True) and updater:
             if not self._update_deferred(time.time()):  # deferred: the timer retries in 10 min

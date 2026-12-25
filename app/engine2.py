@@ -7,25 +7,6 @@ from pathlib import Path
 from . import paths
 
 
-def base() -> Path:
-    """Where 2.x lives. Not a module constant: data/ is replaced by tests and portable copies."""
-    return paths.DATA / "engines" / "flowseal2"
-
-
-def _ver_key(name: str) -> tuple[int, ...]:
-    try:
-        return tuple(int(x) for x in name.strip().lstrip("vV").split("."))
-    except ValueError:
-        return (0,)
-
-
-def _installed_dirs() -> list[Path]:
-    try:
-        return [p for p in base().iterdir() if p.is_dir() and (p / "bin" / "winws2.exe").is_file()]
-    except OSError:
-        return []
-
-
 def bundled() -> Path | None:
     """2.x, поставленная вместе с программой."""
     p = paths.VENDOR / "flowseal2"
@@ -40,9 +21,11 @@ def _version_of(p: Path) -> str:
 
 
 def root() -> Path | None:
-    """Версия 2.x: сначала data/engines, потом встроенная в vendor."""
-    dirs = _installed_dirs()
-    return max(dirs, key=lambda p: _ver_key(p.name)) if dirs else bundled()
+    """Версия 2.x только из комплекта (vendor/zapret/flowseal2).
+
+    Старые копии в data/engines больше не используются: они могли остаться от прежней установки 2.0.0
+    неполными или устаревшими и подменяли встроенный движок. data/ - каталог пользовательских данных."""
+    return bundled()
 
 
 def version() -> str:

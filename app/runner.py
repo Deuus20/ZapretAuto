@@ -15,6 +15,7 @@ from . import paths, vpn
 from .strategies import StrategyLike
 
 EXES = ("winws.exe", "winws2.exe")  # winws2: Flowseal 2.x engine (winws2 + Lua)
+_own_pid: int | None = None  # PID of the winws started by this process: отчёт берёт именно его
 CREATE_NO_WINDOW = 0x08000000
 ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000  # every captured game packet waits for winws: don't queue it behind the game
 def is_admin() -> bool:
@@ -52,7 +53,6 @@ class Runner:
     def __init__(self, engine: str = "zapret1") -> None:
         self.engine = engine
         self.proc: subprocess.Popen | None = None
-        self.current: StrategyLike | None = None
         self._out = None  # winws output file of the current run
         self._lock = threading.RLock()
         self.vpn_ips: set[str] = set()  # VPN servers left out of the capture filter at start
@@ -64,6 +64,7 @@ class Runner:
     def start(self, s: StrategyLike, game_tcp: bool = False, game_udp: bool = False,
               auto_hostlist: bool = False, skip: set[str] | frozenset[str] = frozenset()) -> None:
         """skip: servers of games switched off by hand, left out of the capture like VPN servers."""
+        global _own_pid
         with self._lock:
             self.stop()
             try:
@@ -94,17 +95,21 @@ class Runner:
                 out.close()
                 self._out = None
                 raise
-            self.current = s
+            _own_pid = getattr(self.proc, "pid", None)
     def stop(self) -> None:
+        global _own_pid
         with self._lock:
             p = self.proc
+            pid = getattr(p, "pid", None) if p is not None else None
             if p is not None and p.poll() is None:
                 p.terminate()
                 try:
                     p.wait(5)
                 except subprocess.TimeoutExpired:
                     p.kill()
-            self.proc = self.current = None
+            self.proc = None
+            if pid is not None and _own_pid == pid:
+                _own_pid = None
             out = getattr(self, "_out", None)
             if out:
                 out.close()
@@ -239,19 +244,59 @@ def last_output(lines: int = 20, engine: str = "zapret1") -> str:
     except OSError:
         return ""
     return "\n".join(text.splitlines()[-lines:])
-def running_argv() -> list[str] | None:
+def running_argv(engine: str | None = None, pid: int | None = None) -> list[str] | None:
     """Командная строка запущенного winws, как её видит Windows: в отчёте нужна настоящая, с игровыми
-    флагами, а не шаблон стратегии (по шаблону не видно, включён ли обход игр)."""
+    флагами, а не шаблон стратегии (по шаблону не видно, включён ли обход игр).
+
+    Сначала свой процесс (PID, запущенный Runner): чужой winws из другой папки не должен попасть в отчёт.
+    Если своего PID нет, ищем по exe выбранного движка; процесс с тем же именем, но из другой папки, - чужой."""
+    own = _own_pid if pid is None else pid
+    if own:
+        try:
+            p = psutil.Process(own)
+            if (p.name() or "").lower() in EXES:
+                cmd = p.cmdline()
+                if cmd:
+                    return list(cmd)
+        except (psutil.Error, OSError):
+            pass
+    if engine is None:
+        try:
+            from .settings import load_settings
+            engine = load_settings().get("engine")
+        except Exception:  # noqa: BLE001 (отчёт не должен падать из-за настроек)
+            engine = None
+    from . import engine as enginemod
+    eng = enginemod.normalize(engine)
+    want: Path | None
+    if eng == enginemod.ZAPRET1:
+        want, want_name = paths.BIN / "winws.exe", "winws.exe"
+    else:
+        from . import engine2
+        root = engine2.root()
+        want = root / "bin" / "winws2.exe" if root else None
+        want_name = "winws2.exe"
+    fallback: list[str] | None = None
     for p in psutil.process_iter(["name"]):
-        if (p.info["name"] or "").lower() not in EXES:
+        if (p.info["name"] or "").lower() != want_name:
             continue
         try:
             cmd = p.cmdline()
         except (psutil.Error, OSError):
             continue
-        if cmd:
-            return list(cmd)
-    return None
+        if not cmd:
+            continue
+        try:
+            exe = p.exe()
+        except (psutil.Error, OSError, AttributeError):
+            exe = None
+        if want is not None and exe:
+            if _same_file(exe, want):
+                return list(cmd)
+            continue  # чужой winws с тем же именем
+        if fallback is None:  # exe не прочитать (права/тест): только по имени движка
+            fallback = list(cmd)
+    return fallback
 SERVICE_ERRORS = ("service cannot be started", "она отключена", "не имеет связанных")
 def windivert_service_error(output: str) -> bool:
     """winws не смог открыть драйвер: служба WinDivert отключена или помечена на удаление (Windows, код 1058)."""

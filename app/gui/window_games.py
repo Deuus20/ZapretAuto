@@ -120,7 +120,10 @@ class GamesMixin(WindowBase):
         menu.addSeparator()
         menu.addAction("Сбросить адреса", self.reset_game)
         menu.addAction("Не игра", self.ignore_game)
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        try:
+            menu.exec(self.table.viewport().mapToGlobal(pos))
+        finally:
+            menu.deleteLater()  # a context menu per right-click otherwise stayed until the window closed
 
     def ignore_game(self):
         exes = self._selected_exes()

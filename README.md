@@ -6,12 +6,12 @@
 [![release](https://img.shields.io/github/v/release/Deuus20/ZapretAuto)](https://github.com/Deuus20/ZapretAuto/releases/latest)
 
 ZapretAuto это программа для Windows, которая сама настраивает и поддерживает обход блокировок Discord, YouTube
-и онлайн-игр. Внутри работают движок [zapret](https://github.com/bol-van/zapret) (winws + WinDivert) и стратегии
+и онлайн-игр. Внутри работают движок [zapret](https://github.com/bol-van/zapret) (winws/winws2 + WinDivert) и стратегии
 [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube). Программа подбирает
 стратегию под вашего провайдера, следит за доступом к сайтам и обновляется сама.
 
 Стратегии можно смешивать: для каждой группы целей (Discord, YouTube, голос, игры) программа выбирает лучший
-профиль и собирает из них одну команду winws. Адреса игровых серверов она записывает сама: следит за запущенными
+профиль и собирает из них одну команду winws или winws2. Адреса игровых серверов она записывает сама: следит за запущенными
 играми, перехватывает их трафик через WinDivert и складывает IP серверов в `data/lists/ipset-games.txt`, а этот
 список подставляется в игровой фильтр. Поэтому обход работает не только в браузере, но и в матчах, лобби и
 голосовых чатах.
@@ -39,7 +39,7 @@ ZapretAuto это программа для Windows, которая сама н�
 
 **Подбор стратегий**
 - Проверяет сайты с TLS-отпечатком Chrome, то есть так же, как их открывают браузеры и Discord.
-- Проверяет все стратегии Flowseal на Discord, YouTube (включая скорость и сервер, с которого идёт видео),
+- Проверяет все стратегии выбранного движка Flowseal на Discord, YouTube (включая скорость и сервер, с которого идёт видео),
   голосовой чат Discord и выбирает лучшую. После подбора показывает итог: «26 из 28 проверок (было 18)».
 - Собирает **комбинацию**: для каждой группы сайтов берёт профиль из той стратегии, которая справляется с ней лучше.
 
@@ -54,9 +54,9 @@ ZapretAuto это программа для Windows, которая сама н�
   VPN или другую сеть, а не крутит подбор заново.
 - Если подбор не помог и белых списков нет, предлагает отчёт разработчику; второй движок можно включить
   в «Настройках» и вернуться на первый одним переключателем.
-- Перезапускает winws, если он упал, и после выхода компьютера из сна.
+- Перезапускает движок (winws или winws2), если он упал, и после выхода компьютера из сна.
 - Сама находит сайты, которые режет DPI, и включает для них обход.
-- Обновляет zapret, свои списки IP и саму себя. Установщик проверяется по SHA-256 и подписи.
+- Обновляет свои списки IP и саму себя. Установщик проверяется по SHA-256 и подписи.
 - Тихо стартует в трей вместе с Windows.
 
 **Игры**
@@ -169,7 +169,7 @@ powershell -File build.ps1                   # тесты, exe и установ
 
 ## Лицензии
 
-Код ZapretAuto распространяется по MIT, текст в [LICENSE](LICENSE). В состав входят сторонние компоненты: zapret и стратегии Flowseal (MIT), WinDivert (LGPLv3), Qt и PySide6 (LGPLv3), Cygwin (LGPLv3+ с исключением), Python (PSF-2.0), PyInstaller (GPLv2+ с исключением). Полные тексты, copyright и ссылки на исходники: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) и папка `LICENSES`.
+Код ZapretAuto распространяется по MIT, текст в [LICENSE](LICENSE). В состав входят сторонние компоненты: zapret и стратегии Flowseal 1.10.4 и 2.0.0 (MIT), WinDivert (LGPLv3), Qt и PySide6 (LGPLv3), Cygwin (LGPLv3+ с исключением), Python (PSF-2.0), PyInstaller (GPLv2+ с исключением), requests (Apache-2.0), urllib3 (MIT), psutil (BSD-3-Clause) и другие Python-зависимости. Полные тексты, copyright и ссылки на исходники: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) и папка `LICENSES`.
 
 ## Благодарности
 
@@ -180,7 +180,7 @@ powershell -File build.ps1                   # тесты, exe и установ
 ## In English
 
 ZapretAuto is a Windows tray app that keeps Discord, YouTube and online games working through Russian DPI
-blocking. It wraps [zapret](https://github.com/bol-van/zapret) (winws + WinDivert) and the
+blocking. It wraps [zapret](https://github.com/bol-van/zapret) (winws/winws2 + WinDivert) and the
 [Flowseal](https://github.com/Flowseal/zapret-discord-youtube) strategy pack, and automates everything around them:
 
 - **Auto-pick**: tests all strategies with a Chrome TLS fingerprint against Discord, YouTube and voice targets,
@@ -188,10 +188,13 @@ blocking. It wraps [zapret](https://github.com/bol-van/zapret) (winws + WinDiver
 - **Self-healing**: background access checks, automatic re-pick on failures (never mid-game), winws crash restart,
   sleep/resume handling, auto-learned blocked domains (`--hostlist-auto`).
 - **Games**: detects running games (including Steam networking and UDP traffic via WinDivert flow capture),
-  bypasses their match servers, and finds per-game strategies by launching the game and counting servers that answered.
-- **Updates**: zapret and the app itself update from GitHub releases, with SHA-256 and a signed manifest checked before
-  install. Releases are built and self-tested by GitHub Actions.
-- **Shared ISP database**: proven picks per ASN, crowd-sourced through issues and merged by a GitHub Action.
+  collects their match-server addresses and bypasses them; removes an address if the connection gets worse.
+  Found addresses can be shared through the shared games database.
+- **Updates**: the app itself updates from GitHub releases, with SHA-256 and a signed manifest checked before
+  install. The bundled Flowseal/zapret engine is fixed in the build and is not updated. Releases are built and
+  self-tested by GitHub Actions.
+- **Two engines**: Flowseal 1.10.4 (winws) is the default; Flowseal 2.0.0 (winws2 + Lua) ships in the bundle and is
+  enabled by a switch in Settings. The app does not update zapret.
 
 The UI is Russian. Install: download `ZapretAuto-Setup.exe` from [Releases](https://github.com/Deuus20/ZapretAuto/releases/latest).
 

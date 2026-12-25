@@ -265,17 +265,17 @@ def apply(servers: list[str]) -> tuple[bool, str]:
     name = adapter()
     if not name:
         return False, "не удалось определить активный сетевой адаптер"
-    from .diag import _run
-    rc, out = _run(["netsh", "interface", "ipv4", "set", "dnsservers", f"name={name}", "source=static",
+    from .diag import _run, system_exe
+    rc, out = _run([system_exe("netsh.exe"), "interface", "ipv4", "set", "dnsservers", f"name={name}", "source=static",
                     f"address={addrs[0]}", "register=primary"])
     if rc != 0:
         return False, f"netsh: {out.strip()[:160] or 'код ' + str(rc)}"
     for a in addrs[1:]:
-        rc, out = _run(["netsh", "interface", "ipv4", "add", "dnsservers", f"name={name}", f"address={a}",
+        rc, out = _run([system_exe("netsh.exe"), "interface", "ipv4", "add", "dnsservers", f"name={name}", f"address={a}",
                         "index=2"])
         if rc != 0:
             return False, f"netsh: {out.strip()[:160] or 'код ' + str(rc)}"
-    _run(["ipconfig", "/flushdns"])
+    _run([system_exe("ipconfig.exe"), "/flushdns"])
     got = current(name)
     if addrs[0] not in got:
         return False, f"не применилось: сейчас {', '.join(got) or 'пусто'}"
@@ -287,11 +287,11 @@ def restore() -> tuple[bool, str]:
     name = adapter()
     if not name:
         return False, "не удалось определить активный сетевой адаптер"
-    from .diag import _run
-    rc, out = _run(["netsh", "interface", "ipv4", "set", "dnsservers", f"name={name}", "source=dhcp"])
+    from .diag import _run, system_exe
+    rc, out = _run([system_exe("netsh.exe"), "interface", "ipv4", "set", "dnsservers", f"name={name}", "source=dhcp"])
     if rc != 0:
         return False, f"netsh: {out.strip()[:160] or 'код ' + str(rc)}"
-    _run(["ipconfig", "/flushdns"])
+    _run([system_exe("ipconfig.exe"), "/flushdns"])
     return True, "DNS снова от провайдера"
 
 

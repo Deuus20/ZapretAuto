@@ -2,6 +2,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app import engine, engine2, paths, runner, settings, strategies2
 from app.strategies import Profile
 
@@ -37,7 +39,7 @@ def _bat(*extra: str) -> str:
             '--ipset-exclude="%LISTS%ipset-exclude.txt" ^\n'
             '--new ^\n'
             '%YoutubeWSProfile% ^\n'
-            '--name="Domain TLS" --filter-tcp=443 --hostlist="%LISTS%list-google.txt" ^\n'
+            '--name="Domain Quic" --filter-tcp=443 --hostlist="%LISTS%list-google.txt" ^\n'
             '--payload=tls_client_hello --lua-desync=multisplit:pos=1 '
             + " ".join(extra) + "\n")
 
@@ -56,7 +58,10 @@ def test_engine2_parser_and_argv(tmp_path, monkeypatch):
     assert not any(a.startswith(("--wf-tcp=", "--wf-udp=")) for a in argv)
     assert any("zapret-lib.lua" in a for a in argv)
     assert any(a.startswith("--name=GooglevideoWS") for a in argv)  # %YoutubeWSProfile%
+    assert "--name=Domain Quic" in argv  # кавычки держат пробел в имени
+    assert argv.count("--new") == 2  # GooglevideoWS не склеился со следующим профилем
     assert any("ipset-games.txt" in a for a in argv)  # профиль ipset-all
+    assert any("ipset-telegram.txt" in a for a in argv)
     assert any("ipset-exclude-vpn.txt" in a for a in argv)
     assert not [a for a in argv if "%" in a]
 
@@ -163,6 +168,186 @@ def test_engine2_list_sync_keeps_full_ipset(tmp_path, monkeypatch):
     assert (tmp_path / "lists" / "ipset-all.txt").read_text(encoding="utf-8") == full
 
 
+def test_default_list_sync_uses_the_real_ipset_from_backup(tmp_path, monkeypatch):
+    """1.10.4 (src == vendor/lists) тоже держит заглушку ipset-all.txt и полный список в .backup."""
+    vendor = tmp_path / "vendor"
+    (vendor / "lists").mkdir(parents=True)
+    monkeypatch.setattr(paths, "VENDOR", vendor)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    stub = "203.0.113.113/32\n"
+    full = "10.0.0.0/8\n" * 1000
+    (vendor / "lists" / "ipset-all.txt").write_text(stub, encoding="utf-8")
+    (vendor / "lists" / "ipset-all.txt.backup").write_text(full, encoding="utf-8")
+    paths.sync_lists()
+    assert (tmp_path / "lists" / "ipset-all.txt").read_text(encoding="utf-8") == full
+    # без .backup уже лежащий полный список не заменяется 18-байтной заглушкой
+    (vendor / "lists" / "ipset-all.txt.backup").unlink()
+    kept = full + "# keep\n"
+    (tmp_path / "lists" / "ipset-all.txt").write_text(kept, encoding="utf-8")
+    paths.sync_lists()
+    assert (tmp_path / "lists" / "ipset-all.txt").read_text(encoding="utf-8") == kept
+
+
+def test_bundled_engine_ignores_stale_data_engine(tmp_path, monkeypatch):
+    """Старая копия в data/engines не перекрывает встроенный vendor/zapret/flowseal2 и не используется."""
+    bundled = tmp_path / "vendor" / "flowseal2"
+    (bundled / "bin").mkdir(parents=True)
+    (bundled / "bin" / "winws2.exe").write_bytes(b"")
+    (bundled / "VERSION").write_text("2.0.0", encoding="utf-8")
+    old = tmp_path / "data" / "engines" / "flowseal2" / "9.9.9"
+    (old / "bin").mkdir(parents=True)
+    (old / "bin" / "winws2.exe").write_bytes(b"")
+    (old / "VERSION").write_text("9.9.9", encoding="utf-8")
+    monkeypatch.setattr(paths, "VENDOR", tmp_path / "vendor")
+    assert engine2.root() == bundled and engine2.version() == "2.0.0"
+    monkeypatch.setattr(paths, "VENDOR", tmp_path / "no-vendor")
+    assert engine2.root() is None  # data-движок старой установки больше не подмена комплекту
+
+
+def test_engine2_mix_carries_needed_blob_and_lua_init_once():
+    base = strategies2.Strategy2("base", "443", "443", [
+        Profile(["--lua-init=@%LUA%blobs.lua", "--template=i"]),
+        Profile(["--name=Youtube", "--filter-tcp=443", "--hostlist=list-google.txt",
+                 "--lua-desync=fake:blob=quic_google"]),
+        Profile(["--name=Domain", "--filter-tcp=80,443", "--hostlist=list-general.txt",
+                 "--lua-desync=fake:blob=stun2"]),
+    ])
+    src = strategies2.Strategy2("src", "443", "443", [
+        Profile(["--blob=zero4:0x00000000", "--lua-init=@%LUA%blobs.lua",
+                 "--lua-init=@%LUA%quic-upgrade.lua",
+                 "--lua-init=zero256=string.rep(string.char(0),256)", "--template=i"]),
+        Profile(["--name=Youtube", "--filter-tcp=443", "--hostlist=list-google.txt",
+                 "--lua-desync=fake:blob=zero4", "--lua-desync=fake:blob=zero256"]),
+    ])
+    m = strategies2.mix("mix", {"tcp:443:list-google": src}, base)
+    pre = m.profiles[0].args
+    assert pre.count("--blob=zero4:0x00000000") == 1
+    assert pre.count("--lua-init=@%LUA%blobs.lua") == 1
+    assert pre.count("--lua-init=@%LUA%quic-upgrade.lua") == 1
+    assert pre.count("--lua-init=zero256=string.rep(string.char(0),256)") == 1
+    assert pre.index("--blob=zero4:0x00000000") < pre.index("--template=i")
+    assert next(p for p in m.profiles if p.group == "tcp:443:list-google").args[-1] == "--lua-desync=fake:blob=zero256"
+
+
+def test_engine2_mix_rejects_conflicting_blob_definitions():
+    base = strategies2.Strategy2("base", "443", "443", [
+        Profile(["--blob=zero4:0x00000000", "--template=i"]),
+        Profile(["--filter-tcp=443", "--hostlist=list-google.txt", "--lua-desync=fake:blob=zero4"]),
+    ])
+    src = strategies2.Strategy2("src", "443", "443", [
+        Profile(["--blob=zero4:0x0F", "--template=i"]),
+        Profile(["--filter-tcp=443", "--hostlist=list-google.txt", "--lua-desync=fake:blob=zero4"]),
+    ])
+    with pytest.raises(ValueError, match="несовместим"):
+        strategies2.mix("mix", {"tcp:443:list-google": src}, base)
+
+
+def test_engine2_mix_carries_real_zero4_blob_for_alt11(tmp_path, monkeypatch):
+    """Реальная пара Flowseal 2.0.0: ALT11 использует zero4, которого нет в преамбуле ALT."""
+    by = {s.name: s for s in strategies2.load_all()}
+    m = strategies2.mix("mix", {"tcp:443:list-google": by["ALT11"]}, by["ALT"])
+    assert m.profiles[0].args.count("--blob=zero4:0x00000000") == 1
+
+
+def test_engine2_argv_adds_telegram_ipset_except_game_udp(tmp_path, monkeypatch):
+    root = _engine_root(tmp_path)
+    monkeypatch.setattr(engine2, "root", lambda: root)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    (tmp_path / "lists").mkdir()
+    s = strategies2.Strategy2("s", "443", "443", [
+        Profile(["--name=IP-TLS", "--filter-tcp=80,443,8443", "--ipset=%LISTS%ipset-all.txt"]),
+        Profile(["--name=Game-UDP", "--filter-udp=%GameFilterUDP%", "--ipset=%LISTS%ipset-all.txt"]),
+    ])
+    argv = s.argv(game_udp=True)
+    chunks, cur = [], []
+    for a in argv[1:]:
+        if a == "--new":
+            chunks.append(cur)
+            cur = []
+        else:
+            cur.append(a)
+    chunks.append(cur)
+    tcp = next(c for c in chunks if "--name=IP-TLS" in c)
+    udp = next(c for c in chunks if "--name=Game-UDP" in c)
+    assert any("ipset-telegram.txt" in a for a in tcp)
+    assert not any("ipset-telegram.txt" in a for a in udp)  # игровым UDP не подмешиваем Telegram
+    assert any("ipset-games.txt" in a for a in udp)
+
+
+def test_program_data_is_not_used_when_acl_cannot_be_locked(tmp_path, monkeypatch):
+    """ProgramData, не закреплённый за администраторами, не годится для настроек: берём профиль пользователя."""
+    root = tmp_path / "app.exe"
+    root.write_text("x", encoding="utf-8")  # ROOT/data не создать: рядом с файлом нет каталога
+    programdata, local = tmp_path / "programdata", tmp_path / "localappdata"
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.setattr(paths, "PORTABLE", False)
+    monkeypatch.setattr(paths, "DATA_LOCKED", False, raising=False)
+    monkeypatch.setattr(paths, "_lock_down", lambda p: False)
+    monkeypatch.setenv("PROGRAMDATA", str(programdata))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    assert paths._pick_data() == local / "ZapretAuto" / "data"
+    assert paths.DATA_LOCKED is False
+    assert not (programdata / "ZapretAuto" / "data").exists()
+
+
+def test_program_data_is_used_when_acl_is_locked(tmp_path, monkeypatch):
+    root = tmp_path / "app.exe"
+    root.write_text("x", encoding="utf-8")
+    programdata, local = tmp_path / "programdata", tmp_path / "localappdata"
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.setattr(paths, "PORTABLE", False)
+    monkeypatch.setattr(paths, "DATA_LOCKED", False, raising=False)
+    monkeypatch.setattr(paths, "_lock_down", lambda p: True)
+    monkeypatch.setenv("PROGRAMDATA", str(programdata))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    assert paths._pick_data() == programdata / "ZapretAuto" / "data"
+    assert paths.DATA_LOCKED is True
+    assert not (local / "ZapretAuto" / "data").exists()
+
+
+def test_running_argv_prefers_our_own_pid(monkeypatch):
+    class Own:
+        def name(self):
+            return "winws.exe"
+
+        def cmdline(self):
+            return ["winws.exe", "--ours"]
+
+    monkeypatch.setattr(runner, "_own_pid", 4242)
+    monkeypatch.setattr(runner.psutil, "Process", lambda pid: Own())
+    monkeypatch.setattr(runner.psutil, "process_iter", lambda attrs: [])
+    assert runner.running_argv() == ["winws.exe", "--ours"]
+
+
+def test_running_argv_ignores_foreign_same_name_winws(tmp_path, monkeypatch):
+    """winws2.exe из чужой папки не попадает в отчёт: нужен exe выбранного движка."""
+    root = _engine_root(tmp_path)
+    monkeypatch.setattr(engine2, "root", lambda: root)
+    monkeypatch.setattr(runner, "_own_pid", None)
+    settings._cache = None
+    settings.save_settings(engine="flowseal2")
+
+    class P:
+        def __init__(self, exe, cmd):
+            self.info = {"name": "winws2.exe"}
+            self._exe, self._cmd = exe, cmd
+
+        def exe(self):
+            return str(self._exe)
+
+        def cmdline(self):
+            return self._cmd
+
+    foreign = tmp_path / "foreign" / "winws2.exe"
+    foreign.parent.mkdir()
+    foreign.write_bytes(b"x")
+    procs = [P(foreign, ["winws2.exe", "--foreign"]), P(root / "bin" / "winws2.exe", ["winws2.exe", "--ours"])]
+    monkeypatch.setattr(runner.psutil, "process_iter", lambda attrs: procs)
+    assert runner.running_argv() == ["winws2.exe", "--ours"]
+    monkeypatch.setattr(runner.psutil, "process_iter", lambda attrs: procs[:1])
+    assert runner.running_argv() is None
+
+
 def test_gui_engine_switch_keeps_each_strategy(tmp_path, monkeypatch):
     from helpers import _close, _gui
     monkeypatch.setattr(engine2, "installed", lambda: True)
@@ -190,7 +375,6 @@ def test_bundled_engine_is_used_when_data_empty(tmp_path, monkeypatch):
     (bundled / "bin" / "winws2.exe").write_bytes(b"")
     (bundled / "lua").mkdir()
     (bundled / "VERSION").write_text("2.0.0", encoding="utf-8")
-    monkeypatch.setattr(engine2, "base", lambda: tmp_path / "data")
     assert engine2.root() == bundled and engine2.version() == "2.0.0"
 
 

@@ -15,6 +15,32 @@ def test_all_upstream_strategies_parse_and_resolve():
         assert not any(re.search(r"%[\w~]+%", a) for a in argv), s.name
         assert argv.count("--new") == len(s.profiles) - 1
 
+
+def test_parse_bat_quotes_spaces_and_keeps_windows_paths(tmp_path):
+    """--name="Domain Quic" - один аргумент; обратные слэши Windows-пути не экранируются."""
+    f = tmp_path / "general.bat"
+    f.write_text('@echo off\r\n"%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 '
+                 '--name="Domain Quic" --filter-tcp=443 --dpi-desync=fake '
+                 r'--hostlist=C:\Windows\System32\drivers\etc\hosts' + "\r\n", encoding="utf-8")
+    s = strategies.parse_bat(f)
+    assert s.profiles[0].args == ["--name=Domain Quic", "--filter-tcp=443", "--dpi-desync=fake",
+                                  r"--hostlist=C:\Windows\System32\drivers\etc\hosts"]
+
+
+def test_to_bat_quotes_arguments_with_spaces_for_round_trip(tmp_path):
+    """Ручной микс с --name="Domain Quic" сохраняется пресетом и читается обратно тем же аргументом."""
+    f = tmp_path / "general.bat"
+    f.write_text('@echo off\r\n"%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 '
+                 '--name="Domain Quic" --filter-tcp=443 --hostlist="%LISTS%list-google.txt"\r\n',
+                 encoding="utf-8")
+    s = strategies.parse_bat(f)
+    out = strategies.to_bat(s)
+    assert '"--name=Domain Quic"' in out
+    again = tmp_path / "saved.bat"
+    again.write_text(out, encoding="utf-8")
+    assert strategies.parse_bat(again).profiles[0].args == s.profiles[0].args
+
+
 def test_game_and_vpn_lists_are_wired():
     s = strategies.load_all()[0]
     argv = s.argv()

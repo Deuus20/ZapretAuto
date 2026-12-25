@@ -55,7 +55,7 @@ def test_restart_discord_after_vpn(monkeypatch):
     monkeypatch.setattr(vpn.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
     assert vpn.restart_discord() == ["discord.exe"]
     assert killed == ["discord.exe"]
-    assert started == [["explorer.exe", r"C:\D\app-1\Discord.exe"]]  # unelevated, once per build
+    assert started == [[vpn.system_exe("explorer.exe"), r"C:\D\app-1\Discord.exe"]]  # full path, once per build
     killed.clear(), started.clear()
     procs[:] = procs[2:]
     assert vpn.restart_discord() == [] and not started  # Discord wasn't running: don't start it

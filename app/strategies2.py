@@ -67,8 +67,6 @@ class Strategy2:
     wf_tcp: str
     wf_udp: str
     profiles: list[Profile] = field(default_factory=list)
-    path: Path | None = None
-    engine: str = ENGINE
 
     def argv(self, game_tcp: bool = False, game_udp: bool = False, auto_hostlist: bool = False) -> list[str]:
         """auto_hostlist не поддержан: в 2.0.0 нет профиля --hostlist-auto, и подмешивать его нельзя."""
@@ -103,7 +101,9 @@ class Strategy2:
                 if a == "%YoutubeWSOptions%":
                     args += ws_options
                 elif a == "%YoutubeWSProfile%":
-                    args += ws_profile[:-1] if ws_profile and ws_profile[-1] == "--new" else ws_profile
+                    # %YoutubeWSProfile% - это целый профиль GooglevideoWS, и он заканчивается --new:
+                    # без разделителя он склеивается со следующим профилем (Domain Quic) и не работает.
+                    args += ws_profile
                 else:
                     args.append(sub(a))
             # VPN never desyncs. winws2 не даёт зарегистрировать один и тот же --ipset-exclude дважды,
@@ -114,6 +114,8 @@ class Strategy2:
                 vpn_added = True
             if "ipset-all" in p.group:
                 args.insert(1, f"--ipset={paths.LISTS / 'ipset-games.txt'}")
+                if p.group != "udp:game:ipset-all":  # Telegram calls must not get the game UDP fakes
+                    args.insert(1, f"--ipset={paths.LISTS / 'ipset-telegram.txt'}")
                 args.append(f"--ipset-exclude={paths.LISTS / 'ipset-exclude-games.txt'}")
                 if any(a.startswith("--filter-tcp") for a in args):  # Steam client link shares SDR nets
                     args.append(f"--ipset-exclude={paths.LISTS / 'ipset-exclude-steam.txt'}")
@@ -145,11 +147,49 @@ def mix(name: str, picks: dict[str, Strategy2], base: Strategy2) -> Strategy2:
     Профили шаблонов (--template) и группы, которые встречаются несколько раз, не трогаем:
     иначе winws2 получает два --template=i или два одинаковых blob. Это эвристика, поэтому
     результат всё равно проверяется через winws2 --dry-run."""
+    def blob_defs(args: list[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for a in args:
+            if a.startswith("--blob="):
+                bname, sep, data = a[len("--blob="):].partition(":")
+                if sep and bname:
+                    out[bname] = data
+        return out
+
+    def blob_uses(args: list[str]) -> set[str]:
+        out: set[str] = set()
+        for a in args:
+            if not a.startswith("--blob="):
+                out.update(re.findall(r"(?:^|:)blob=([A-Za-z0-9_.-]+)", a))
+        return out
+
+    def lua_inits(args: list[str]) -> list[str]:
+        return [a for a in args if a.startswith("--lua-init=")]
+
+    def inline_lua(args: list[str]) -> dict[str, str]:
+        """--lua-init=NAME=CODE задаёт глобальную переменную Lua (например zero256)."""
+        out: dict[str, str] = {}
+        for a in lua_inits(args):
+            value = a[len("--lua-init="):]
+            if value.startswith("@"):
+                continue
+            gname, sep, _ = value.partition("=")
+            if sep and gname:
+                out[gname] = a
+        return out
+
     profiles: list[Profile] = []
     wf_tcp, wf_udp = base.wf_tcp, base.wf_udp
     base_count: dict[str, int] = {}
     for p in base.profiles:
         base_count[p.group] = base_count.get(p.group, 0) + 1
+    base_global = base.profiles[0].args if base.profiles else []
+    base_blobs = blob_defs(base_global)
+    base_lua = set(lua_inits(base_global))
+    base_inline = inline_lua(base_global)
+    add_blobs: dict[str, str] = {}
+    add_lua: list[str] = []
+    add_inline: dict[str, str] = {}
     for p in base.profiles:
         src = picks.get(p.group)
         candidates = [q for q in src.profiles if q.group == p.group] if src else []
@@ -161,8 +201,49 @@ def mix(name: str, picks: dict[str, Strategy2], base: Strategy2) -> Strategy2:
         if alt is not None and src is not None:
             wf_tcp, wf_udp = _merge_wf(wf_tcp, src.wf_tcp), _merge_wf(wf_udp, src.wf_udp)
             profiles.append(alt)
+            # Глобальные определения профиля-источника: blob можно объявить в его преамбуле, а lua-init
+            # подключить файл/переменную. Без них перенесённый профиль падает при разборе winws2.
+            src_global = src.profiles[0].args if src.profiles else []
+            src_blobs = blob_defs(src_global)
+            for bname in sorted(blob_uses(alt.args) & set(src_blobs)):
+                value = src_blobs[bname]
+                if bname in base_blobs:
+                    if base_blobs[bname] != value:
+                        raise ValueError(f"{name}: --blob={bname} в основе ({base_blobs[bname]}) и в профиле "
+                                         f"{p.group} ({value}) разный: комбинация несовместима")
+                elif bname in add_blobs:
+                    if add_blobs[bname] != value:
+                        raise ValueError(f"{name}: --blob={bname} у выбранных профилей разный: "
+                                         "комбинация несовместима")
+                else:
+                    add_blobs[bname] = value
+            for a in lua_inits(src_global):
+                if a in base_lua:
+                    continue
+                for gname in inline_lua([a]):
+                    if gname in add_inline and add_inline[gname] != a:
+                        raise ValueError(f"{name}: --lua-init={gname} у выбранных профилей разный: "
+                                         "комбинация несовместима")
+                    if gname in base_inline and base_inline[gname] != a:
+                        raise ValueError(f"{name}: --lua-init={gname} в основе и в профиле {p.group} разный: "
+                                         "комбинация несовместима")
+                    add_inline[gname] = a
+                if a not in add_lua:
+                    add_lua.append(a)
         else:
             profiles.append(p)
+    if add_blobs or add_lua:
+        blob_args = [f"--blob={bname}:{value}" for bname, value in add_blobs.items()]
+        if profiles:
+            args = list(profiles[0].args)  # не правим профиль исходной стратегии
+            template = next((i for i, a in enumerate(args) if a.startswith("--template=")), len(args))
+            at = next((i for i, a in enumerate(args) if a.startswith("--lua-init=")), template)
+            args[at:at] = blob_args
+            template = next((i for i, a in enumerate(args) if a.startswith("--template=")), len(args))
+            args[template:template] = add_lua
+            profiles[0] = Profile(args)
+        else:
+            profiles.append(Profile(blob_args + add_lua))
     return Strategy2(name, wf_tcp, wf_udp, profiles)
 
 
@@ -172,7 +253,24 @@ def parse_bat(path: Path) -> Strategy2:
     m = re.search(r'winws2\.exe"\s+(.*)', text)
     if not m:
         raise ValueError(f"no winws2 command in {path.name}")
-    tokens = shlex.split(m.group(1).replace("^!", "!"), posix=False)
+    def _split(line: str) -> list[str]:
+        """Кавычки держат пробелы, обратные слэши остаются как есть (Windows-пути)."""
+        out, cur, quoted, have = [], [], False, False
+        for c in line:
+            if c == '"':
+                quoted = not quoted
+                have = True
+            elif c.isspace() and not quoted:
+                if have:
+                    out.append("".join(cur))
+                    cur, have = [], False
+            else:
+                cur.append(c)
+                have = True
+        if have:
+            out.append("".join(cur))
+        return out
+    tokens = _split(m.group(1).replace("^!", "!"))
     wf_tcp = wf_udp = GAME_OFF
     profiles, cur = [], []
     for t in tokens:
@@ -192,7 +290,7 @@ def parse_bat(path: Path) -> Strategy2:
     if cur:
         profiles.append(Profile(cur))
     name = re.sub(r"^general\s*\(?|\)?$", "", path.stem) or "default"
-    return Strategy2(name, wf_tcp, wf_udp, profiles, path)
+    return Strategy2(name, wf_tcp, wf_udp, profiles)
 
 
 _CACHE: tuple[tuple, list[Strategy2]] | None = None

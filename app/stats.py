@@ -1,5 +1,6 @@
 """Small event history (data/stats.json) for the Statistics tab. Keeps 30 days."""
 import json
+import math
 import os
 import threading
 import time
@@ -21,9 +22,27 @@ def _load(strict: bool = False) -> list:
         return []
     try:
         d = json.loads(text)
-        return d if isinstance(d, list) else []
-    except ValueError:
+    except (ValueError, TypeError):
         return []
+    if not isinstance(d, list):
+        return []
+    # The file is not ours alone: it may be edited by hand or damaged by a tool. A valid JSON list of
+    # something other than events (null, numbers, {"t": "x"}) must not crash startup or the statistics tab.
+    out = []
+    for e in d:
+        if not isinstance(e, dict):
+            continue
+        t = e.get("t")
+        if isinstance(t, bool) or not isinstance(t, (int, float)):
+            continue
+        if isinstance(t, float) and not math.isfinite(t):  # NaN/Infinity are valid JSON for Python's parser
+            continue
+        if not 0 <= t <= 4102444800:  # year 2100: a broken timestamp must not overflow localtime/uptime math
+            continue
+        if not isinstance(e.get("k"), str):
+            continue
+        out.append(e)
+    return out
 def record(kind: str, **data) -> None:
     """kind: check (ok: bool) | repick (reason) | crash | start | stop | ipset | switch (to)."""
     with _lock:  # history is a nice-to-have: a locked file must neither wipe it nor break the caller (crash restart)
@@ -51,11 +70,11 @@ def summary(days: int = 7) -> dict:
         elif e["k"] == "start":
             started = e["t"]
         elif e["k"] in ("stop", "crash") and started is not None:
-            up += e["t"] - started
+            up += max(0.0, e["t"] - started)
             started = None
         last = e["t"]
     if started is not None:
-        up += time.time() - started
+        up += max(0.0, time.time() - started)
     repicks = [e for e in ev if e["k"] == "repick"]
     return {"days": days, "checks": len(checks), "ok_pct": round(100 * ok / len(checks)) if checks else None,
             "repicks": len(repicks), "last_repick": max((e["t"] for e in repicks), default=None),
@@ -71,7 +90,10 @@ def daily(days: int = 7) -> list[dict]:
         t = time.localtime(start + i * 86400 + 3 * 3600)  # +3 h: a DST jump can't slip into the previous day
         out.append({"day": time.strftime("%d.%m", t), "checks": 0, "fails": 0, "crashes": 0, "repicks": 0})
     for e in _load():
-        t = time.localtime(e.get("t", 0))
+        try:
+            t = time.localtime(e.get("t", 0))
+        except (OSError, OverflowError, ValueError):
+            continue
         key = time.strftime("%d.%m", t)
         d = next((d for d in out if d["day"] == key), None)
         if d is None or e.get("t", 0) < start:

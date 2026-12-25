@@ -12,5 +12,7 @@ __pycache__/
 /.pytest_cache/
 # закрытый ключ подписи релиза — только вне репозитория
 *.ed25519
-# манифест целостности vendor пишется сборкой и после обновления zapret
+# локальные настройки Claude Code — у каждого свои
+.claude/settings.local.json
+# манифест целостности vendor пишется сборкой
 /vendor/zapret/MANIFEST.sha256

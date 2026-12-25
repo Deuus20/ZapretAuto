@@ -91,3 +91,28 @@ def test_runtime_lock_has_hashes_for_every_pin():
         assert len(block) == 2, f"{name}=={ver} нет в requirements.lock, пересоберите lock"
         assert "--hash=sha256:" in block[1].split("\n\n", 1)[0], f"у {name}=={ver} нет хэшей"
 
+
+def test_docs_do_not_restore_removed_features():
+    """README и руководство не должны снова обещать удалённые обновление zapret, базу по провайдерам и стратегии игр."""
+    files = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", *sorted((ROOT / "docs").glob("*.md"))]
+    text = "\n".join(p.read_text(encoding="utf-8") for p in files)
+    stale = (
+        "Обновляет zapret, свои списки IP и саму себя",
+        "новые версии ZapretAuto и zapret",
+        "Стратегия игры",
+        "есть профиль игры",
+        "per-game strategies",
+        "zapret and the app itself update",
+        "Shared ISP database",
+        "в общей базе отчётов",
+        "у вас та же комбинация",
+    )
+    for phrase in stale:
+        assert phrase not in text, f"устаревшее обещание в документации: {phrase}"
+
+
+def test_render_demo_data_is_current():
+    text = (ROOT / "tools" / "render.py").read_text(encoding="utf-8")
+    assert "в общей базе отчётов" not in text
+    assert "7 из 21" not in text
+    assert "7 из 22" in text

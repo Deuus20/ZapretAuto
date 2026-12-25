@@ -116,19 +116,13 @@ class PagesMixin(WindowBase):
         self.tab_lists = self.tabs.indexOf(lists_page)
         self.load_list()
         self.set_advanced(bool(self.settings.get("show_advanced")), save=False)
-        ver = "недоступно"
-        if updater:
-            try:
-                ver = updater.current_version()
-            except Exception:  # noqa: BLE001
-                pass
-        from app import __version__
-        self.lbl_ver.setText(f"ZapretAuto {__version__} · zapret {ver}")
+        self._update_version_label()
         if not updater:
             self.btn_check.setEnabled(False)
         if not gamewatch:
             self.cb["game_watch"].setEnabled(False)
         self.fill_games()  # home games card text, also when watching is off
+        self._sync_engine_ui()
 
     @staticmethod
     def _page(margins=(20, 16, 20, 16)) -> tuple[QWidget, QVBoxLayout]:
@@ -219,7 +213,7 @@ class PagesMixin(WindowBase):
         self.combo = fit_combo(QComboBox())
         self.combo.setToolTip("«Авто», результат подбора. Можно выбрать стратегию вручную.")
         self.combo.addItem(AUTO)
-        self.combo.addItems([s.name for s in strategies.load_all()])
+        self.combo.addItems([s.name for s in enginemod.strategies_for(self.engine)])
         self.combo.activated.connect(self.on_combo)
         cl.addWidget(self.combo)
         # провайдер приходит из ipinfo.io, это данные, а не разметка
@@ -586,12 +580,17 @@ class PagesMixin(WindowBase):
         b.clicked.connect(self.save_list)
         b_open = q(QPushButton("Открыть папку списков"), objectName="text")
         b_open.setToolTip("Открыть папку с файлами списков в проводнике")
-        b_open.clicked.connect(lambda: os.startfile(str(paths.LISTS)))
+        b_open.clicked.connect(self.open_lists)
         r.addWidget(b)
         r.addStretch()
         r.addWidget(b_open)
         lay.addLayout(r)
         return page
+
+    def open_lists(self):
+        """Open the lists folder. It may not exist yet on a fresh or trimmed install: create it before startfile."""
+        paths.LISTS.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(paths.LISTS))
 
     def _title_bar(self):
         """Dark or light window title bar to match the theme."""
@@ -621,6 +620,22 @@ class PagesMixin(WindowBase):
                     self.on_diag_done(self._last_diag)
                 self.fill_games()
                 self.fill_stats()
+
+    def _engine_version_text(self) -> str:
+        """Active engine title plus its version when the title does not already include it."""
+        title = enginemod.title(self.engine)
+        try:
+            ver = enginemod.version(self.engine)
+        except Exception:  # noqa: BLE001 (a trimmed build has no updater: the header still shows)
+            return title
+        if not ver or ver in title:
+            return title
+        return f"{title}, версия {ver}"
+
+    def _update_version_label(self):
+        """«ZapretAuto 2.7.0 · Flowseal 2.0.0», not the bundled 1.10.4: the header must match the active engine."""
+        from app import __version__
+        self.lbl_ver.setText(f"ZapretAuto {__version__} · {self._engine_version_text()}")
 
     def set_chips(self, res: dict):
         """Service status chips after an access check: a dot and the name, and the words when it fails."""
@@ -743,13 +758,13 @@ class PagesMixin(WindowBase):
         self.btn_toggle.set_state(state)
         self.act_toggle.setText("Выключить" if run else "Включить")
         self.btn_auto.setEnabled(not locked)
+        self.btn_mix.setEnabled(not locked and self.engine != enginemod.FLOWSEAL2)
         c = self.settings.get("strategy")
         manual = c and not c.get("picks") and c != self._auto_choice()
         idx = max(0, self.combo.findText(c["base"])) if manual and c else 0
         if self.combo.currentIndex() != idx:
             self.combo.setCurrentIndex(idx)
         self._sync_diag_controls()  # во время подбора или исправления кнопки диагностики не нажимаются
-        self._sync_engine_ui()
 
     def fill_games(self):
         games = self.watcher.games() if self.watcher else {}

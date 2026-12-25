@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import psutil
 
 from . import known_games, paths
+from .diag import system_exe
 from .settings import load_settings, save_settings
 
 PLACEHOLDER = "203.0.113.113/32"
@@ -507,7 +508,7 @@ class GameWatcher(threading.Thread):
     def _ping_ip(self, ip: str) -> None:
         ms = None
         try:
-            out = subprocess.run(["ping", "-n", "2", "-w", "800", ip], capture_output=True, timeout=10,
+            out = subprocess.run([system_exe("ping.exe"), "-n", "2", "-w", "800", ip], capture_output=True, timeout=10,
                                  creationflags=CREATE_NO_WINDOW).stdout.decode("cp866", "ignore")
             last = [ln for ln in out.splitlines() if "=" in ln]
             m = re.search(r"(\d+)\D{0,4}$", last[-1].strip()) if last else None

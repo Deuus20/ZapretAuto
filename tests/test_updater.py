@@ -361,3 +361,28 @@ def test_repo_files_and_releases_come_from_github_only(monkeypatch):
                     "https://raw.githubusercontent.com/Deuus20/ZapretAuto/main/games-db.json"]
     with pytest.raises(RuntimeError):  # any other download host is rejected
         updater._check_url("https://evil.example.com/a.zip")
+
+
+def test_sign_release_new_key_locks_acl_before_writing_seed(tmp_path, monkeypatch, capsys):
+    """Ключ подписи: файл создаётся пустым, ACL (icacls полным путём, без shell) — до записи секрета."""
+    import os
+    from types import SimpleNamespace
+    if os.name != "nt":
+        pytest.skip("Windows ACL test")
+    spec = importlib.util.spec_from_file_location("sign_release_acl", ROOT / "tools" / "sign_release.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    key = tmp_path / "acl.ed25519"
+    calls = []
+    def run(cmd, **kw):
+        calls.append((cmd, kw))
+        assert key.exists() and key.read_text(encoding="ascii") == ""  # seed must not be written before the ACL
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    tool.new_key(key)
+    capsys.readouterr()
+    cmd, kw = calls[0]
+    assert cmd[0].lower().endswith("icacls.exe") and "/inheritance:r" in cmd and "/grant:r" in cmd
+    assert any(arg.endswith(":F") for arg in cmd)
+    assert kw.get("shell") in (None, False)
+    assert len(base64.b64decode(key.read_text(encoding="ascii").strip())) == 32

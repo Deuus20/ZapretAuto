@@ -237,10 +237,33 @@ def _pick_data() -> Path:
     except OSError:
         pass
     base = Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData") / "ZapretAuto"
-    base.mkdir(parents=True, exist_ok=True)
     d = base / "data"
-    d.mkdir(parents=True, exist_ok=True)
-    DATA_LOCKED = _lock_down(base) and _lock_down(d) and not _suspicious(d)
+    locked = False
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        locked = _lock_down(base) and not _suspicious(base)
+        if locked:
+            d.mkdir(parents=True, exist_ok=True)
+            locked = _lock_down(d) and not _suspicious(d)
+    except OSError:
+        locked = False
+    if locked:
+        DATA_LOCKED = True
+        return d
+    # ProgramData по умолчанию может создать и изменить любой пользователь, а приложение работает от
+    # администратора. Если ACL не закрепился, настройки, списки и пресеты в таком каталоге - чужие данные;
+    # берём папку в профиле пользователя, закрытую от других учётных записей самой Windows. Портативная
+    # копия сюда не попадает: она уже вернулась выше со своим data рядом с exe.
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise RuntimeError("не удалось подготовить защищённый каталог данных: ProgramData не закреплён за "
+                           "администраторами, а LOCALAPPDATA не задан")
+    d = Path(local) / "ZapretAuto" / "data"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"не удалось создать каталог данных {d}: {e}") from e
+    DATA_LOCKED = False
     return d
 DATA = _pick_data()
 LISTS = DATA / "lists"  # runtime lists dir passed to winws (upstream lists + user/game lists)
@@ -274,8 +297,9 @@ def sync_lists(src: Path | None = None) -> None:
             if (LISTS / "ipset-all.txt.custom").exists():
                 continue
             dst = LISTS / "ipset-all.txt"
-            # 2.0.0 ships an 18-byte stub and the real list in .backup: never replace a full list with it
-            if src != vendor_lists and f.stat().st_size < 4096:
+            # 1.10.4 и 2.0.0 кладут в комплект 18-байтную заглушку, а настоящий список - в .backup:
+            # не заменять им полный список (у 1.10.4 src == vendor_lists, поэтому проверка без исключения)
+            if f.stat().st_size < 4096:
                 backup = src / "ipset-all.txt.backup"
                 if backup.is_file() and backup.stat().st_size > f.stat().st_size:
                     source = backup

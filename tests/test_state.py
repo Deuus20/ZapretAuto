@@ -126,3 +126,119 @@ def test_portable_data_is_locked_only_in_portable_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "PORTABLE", False)
     assert paths.ensure_data_locked(tmp_path) is False
     assert calls == []
+
+
+def test_stats_tolerates_valid_but_broken_json(tmp_path, monkeypatch):
+    """A valid JSON list of non-events (null, numbers, missing keys, absurd timestamps) must not crash the app."""
+    import json as _json
+
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    now = time.time()
+    (tmp_path / "stats.json").write_text(_json.dumps([
+        1, "x", None, {"t": "bad", "k": "check"}, {"t": now, "k": 5}, {"k": "start"},
+        {"t": 1e300, "k": "check"}, {"t": 10 ** 1000, "k": "check"}, {"t": True, "k": "check"},
+        {"t": now - 60, "k": "check", "ok": True},
+    ]), encoding="utf-8")
+    s = stats.summary(7)
+    assert s["checks"] == 1 and s["ok_pct"] == 100
+    assert len(stats.daily(7)) == 7
+    stats.record("crash")  # no exception, the one valid event survives
+    left = _json.loads((tmp_path / "stats.json").read_text(encoding="utf-8"))
+    assert [e["k"] for e in left] == ["check", "crash"]
+
+
+def test_stats_non_list_json_does_not_crash(tmp_path, monkeypatch):
+    import json as _json
+
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    (tmp_path / "stats.json").write_text('{"not": "a list"}', encoding="utf-8")
+    assert stats.summary()["checks"] == 0 and len(stats.daily(7)) == 7
+    stats.record("start")
+    assert [e["k"] for e in _json.loads((tmp_path / "stats.json").read_text(encoding="utf-8"))] == ["start"]
+
+
+def test_migration_keeps_latest_manual_2x_choice_and_auto_per_engine(tmp_path, monkeypatch):
+    """While 2.0.0 is active its latest manual pick lives in `strategy`: it must not be lost on migration."""
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    settings._cache = None
+    now = time.time()
+    settings.save_settings(engine="flowseal2", engine_choice_made=True, engine_default_1=True,
+                           strategy={"base": "EXP", "picks": {}},
+                           strategy_zapret1={"base": "ALT8", "picks": {}},
+                           strategy_flowseal2={"base": "ALT8", "picks": {}},  # stale after a manual choice
+                           auto_choice={"base": "EXP", "picks": {}},
+                           last_pick={"score": 1, "total": 2, "time": now})
+    settings.migrate()
+    got = settings.load_settings()
+    assert got["engine"] == "flowseal2" and got["strategy"] == {"base": "EXP", "picks": {}}
+    assert got["strategy_flowseal2"] == {"base": "EXP", "picks": {}}
+    assert got["auto_choice_flowseal2"] == {"base": "EXP", "picks": {}} and "auto_choice" not in got
+    assert "auto_choice_zapret1" not in got
+    assert got["last_pick_engine"] == "flowseal2"
+
+
+def test_migration_assigns_legacy_auto_to_its_engine_not_active(tmp_path, monkeypatch):
+    """A shared legacy auto_choice was 2.0.0's pick while 1.x is active: it must not become 1.x's «Авто»."""
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    settings._cache = None
+    settings.save_settings(engine="zapret1", engine_choice_made=True, engine_default_1=True,
+                           strategy={"base": "ALT8", "picks": {}},
+                           strategy_zapret1={"base": "ALT8", "picks": {}},
+                           strategy_flowseal2={"base": "EXP", "picks": {}},
+                           auto_choice={"base": "EXP", "picks": {}},
+                           last_pick={"score": 1, "total": 2, "time": time.time()})
+    settings.migrate()
+    got = settings.load_settings()
+    assert got["auto_choice_flowseal2"] == {"base": "EXP", "picks": {}}
+    assert "auto_choice_zapret1" not in got and "auto_choice" not in got
+    assert got["last_pick_engine"] == "flowseal2"
+
+
+def test_issue_title_is_redacted_and_header_names_active_engine(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from app import logs, tester
+    monkeypatch.setattr(logs, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    settings._cache = None
+    monkeypatch.setenv("USERNAME", "Ivan")
+    monkeypatch.setattr(tester, "chosen_strategy", lambda *a, **k: None)
+    monkeypatch.setattr(tester, "vpn_active", lambda: None)
+    settings.save_settings(engine="zapret1", strategy={"base": "ALT8", "picks": {}})
+    url = logs.issue_url("Discord 8.8.8.8 у Ivan не грузится", None)
+    q = parse_qs(urlparse(url).query)
+    title = q["title"][0]
+    assert "8.8.8.8" not in title and "Ivan" not in title and "<ip>" in title and "<user>" in title
+    assert "Flowseal 1.10.4" in q["body"][0] and "zapret 1.10.4" not in q["body"][0]
+
+
+def test_issue_header_and_report_use_flowseal_2_when_active(tmp_path, monkeypatch):
+    import json as _json
+    import zipfile
+    from urllib.parse import parse_qs, urlparse
+
+    from app import engine, logs, tester
+    data = tmp_path / "data"
+    (data / "logs").mkdir(parents=True)
+    monkeypatch.setattr(paths, "DATA", data)
+    monkeypatch.setattr(logs, "LOG_DIR", data / "logs")
+    monkeypatch.setattr(tester, "chosen_strategy", lambda *a, **k: None)
+    monkeypatch.setattr(tester, "vpn_active", lambda: None)
+    settings._cache = None
+    settings.save_settings(engine="flowseal2", engine_choice_made=True, engine_default_1=True,
+                           strategy={"base": "EXP", "picks": {}})
+    (data / "logs" / "winws2.log").write_text("winws2 started", encoding="utf-8")
+    url = logs.issue_url("YouTube не грузится", None)
+    body = parse_qs(urlparse(url).query)["body"][0]
+    assert "Flowseal 2.0.0" in body and "1.10.4" not in body
+    monkeypatch.setattr(logs, "report_argv", lambda: None)
+    monkeypatch.setattr(engine, "strategies_for", lambda e: [])
+    dest = tmp_path / "report.zip"
+    logs.make_report(dest)
+    with zipfile.ZipFile(dest) as z:
+        names = z.namelist()
+        info = _json.loads(z.read("info.json"))
+    assert "logs/winws2.log" in names
+    assert info["engine"] == "flowseal2" and info["engine_version"] == "2.0.0"
+    assert info["engine_title"] == "Flowseal 2.0.0" and info["strategies"] == []
+    assert "1.10.4" not in _json.dumps(info, ensure_ascii=False)

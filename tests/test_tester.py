@@ -314,3 +314,144 @@ def test_rolled_back_servers_are_banned_for_a_while():
     s = {"games_bad_ips": ["1.1.1.1", "2.2.2.2", "3.3.3.3"],
          "games_bad_time": {"1.1.1.1": now - 3600, "2.2.2.2": now - 10 * 86400}}
     assert gamewatch.active_bans(s) == {"1.1.1.1"}         # old and untimed bans expire
+
+
+def test_load_targets_falls_back_when_file_is_empty_or_broken(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "VENDOR", tmp_path)
+    (tmp_path / "utils").mkdir()
+    for body in ("", "garbage without targets\n"):
+        (tmp_path / "utils" / "targets.txt").write_text(body, encoding="utf-8")
+        got = {t.key for t in tester.load_targets()}
+        assert {"DiscordMain", "YouTubeWeb"} <= got
+
+
+def test_auto_pick_does_not_save_a_winner_with_zero_successes(tmp_path, monkeypatch):
+    tester = _fake_pick_env(monkeypatch, tmp_path, baseline_ok=3)
+    from app import engine as enginemod
+    from app import strategies
+    only = strategies.Strategy("ONLY", "80,443", "443", [strategies.Profile(["--filter-tcp=80,443"])])
+    monkeypatch.setattr(enginemod, "strategies_for", lambda eng: [only])
+    keys = [f"T{i}" for i in range(10)]
+    calls = []
+
+    def fake_test(runner, s, targets, warmup=0):
+        calls.append(s.name)
+        return {k: (0.1 if len(calls) == 1 else None) for k in keys}
+
+    monkeypatch.setattr(tester, "test_strategy", fake_test)
+    settings.save_settings(strategy={"base": "ALT12", "picks": {}})
+    logs = []
+    assert tester.auto_pick(logs.append) == {}
+    assert any("0 успехов" in m for m in logs)
+    got = settings.load_settings()
+    assert got["strategy"] == {"base": "ALT12", "picks": {}}
+    assert "last_pick" not in got
+
+
+def test_auto_pick_current_with_vanished_pick_still_competes(tmp_path, monkeypatch):
+    tester = _fake_pick_env(monkeypatch, tmp_path, baseline_ok=3)
+    current = {"base": "ALT12", "picks": {"tcp:443:list-google": "GONE"}}
+    settings.save_settings(strategy=current)
+    keys = [f"T{i}" for i in range(10)]
+
+    def fake_test(runner, s, targets, warmup=0):
+        ok = 10 if s.name in ("current", "ALT12") else 8
+        return {k: (0.1 if i < ok else None) for i, k in enumerate(keys)}
+
+    monkeypatch.setattr(tester, "test_strategy", fake_test)
+    logs = []
+    assert tester.auto_pick(logs.append) == current
+    assert any("оставляю текущую" in m for m in logs)
+
+
+def test_auto_pick_engine2_syncs_lists_before_target_groups(tmp_path, monkeypatch):
+    from app import engine as enginemod
+    from app import engine2, strategies2
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    (tmp_path / "lists").mkdir()
+    settings._cache = None
+    settings.save_settings(engine="flowseal2", strategy={"base": "A", "picks": {}}, mix_flowseal2=True)
+    root = tmp_path / "engine2"
+    (root / "lists").mkdir(parents=True)
+    monkeypatch.setattr(engine2, "root", lambda: root)
+    synced = []
+
+    def sync(src=None):
+        synced.append(src)
+        (tmp_path / "lists" / "list-google.txt").write_text("google.com\n", encoding="utf-8")
+
+    monkeypatch.setattr(paths, "sync_lists", sync)
+    seen = {}
+
+    def group(t):
+        seen["lists"] = (tmp_path / "lists" / "list-google.txt").exists()
+        return "tcp:443:list-google"
+
+    monkeypatch.setattr(tester, "target_group", group)
+    monkeypatch.setattr(tester, "load_targets", lambda *a, **k: [tester.Target("T", "https://x")])
+    monkeypatch.setattr(tester, "Runner", lambda eng: type("R", (), {"stop": lambda self: None})())
+    monkeypatch.setattr(tester, "vpn_active", lambda: None)
+    monkeypatch.setattr(tester, "probe_all", lambda ts: {"T": 0.1})
+    monkeypatch.setattr(tester, "test_strategy", lambda runner, s, ts: {"T": 0.1})
+    a = strategies2.Strategy2("A", "443", "443", [])
+    monkeypatch.setattr(enginemod, "strategies_for", lambda eng: [a])
+    tester._auto_pick(lambda m: None, lambda: False, "flowseal2")
+    assert synced == [root / "lists"]
+    assert seen["lists"]  # список 2.0.0 уже синхронизирован, когда считаются группы
+
+
+def test_auto_pick_engine2_incompatible_mix_is_not_fatal(tmp_path, monkeypatch):
+    from app import engine as enginemod
+    from app import strategies2
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
+    (tmp_path / "lists").mkdir()
+    settings._cache = None
+    settings.save_settings(engine="flowseal2", strategy={"base": "A", "picks": {}}, mix_flowseal2=True)
+    targets = [tester.Target(f"T{i}", f"https://x{i}", group="G1" if i < 4 else "G2") for i in range(6)]
+    monkeypatch.setattr(tester, "load_targets", lambda *a, **k: targets)
+    monkeypatch.setattr(tester, "Runner", lambda eng: type("R", (), {"stop": lambda self: None})())
+    monkeypatch.setattr(tester, "vpn_active", lambda: None)
+    monkeypatch.setattr(tester, "probe_all",
+                        lambda ts: {t.key: (0.1 if t.key == "T0" else None) for t in ts})
+
+    def fake_test(runner, s, targets, warmup=0):
+        passed = {"A": {"T0", "T4", "T5"}, "B": {"T0", "T1", "T2", "T3"}}[s.name]
+        return {t.key: (0.1 if t.key in passed else None) for t in targets}
+
+    monkeypatch.setattr(tester, "test_strategy", fake_test)
+    a = strategies2.Strategy2("A", "443", "443", [])
+    b = strategies2.Strategy2("B", "443", "443", [])
+    monkeypatch.setattr(enginemod, "strategies_for", lambda eng: [a, b])
+    monkeypatch.setattr(strategies2, "mix", lambda *a, **k: (_ for _ in ()).throw(ValueError("конфликт blob")))
+    logs = []
+    out = tester._auto_pick(logs.append, lambda: False, "flowseal2")
+    assert out["base"] == "B" and out["picks"] == {}
+    assert any("не собрана" in m and "конфликт blob" in m for m in logs)
+
+
+def test_chosen_strategy_2x_incompatible_mix_falls_back_to_base(tmp_path, monkeypatch):
+    from app import strategies2
+    from app.strategies import Profile
+    base = strategies2.Strategy2("B", "443", "443", [
+        Profile(["--blob=zero4:0x00000000", "--template=i"]),
+        Profile(["--filter-tcp=443", "--hostlist=list-google.txt", "--lua-desync=fake:blob=zero4"]),
+    ])
+    other = strategies2.Strategy2("C", "443", "443", [
+        Profile(["--blob=zero4:0x0F", "--template=i"]),
+        Profile(["--filter-tcp=443", "--hostlist=list-google.txt", "--lua-desync=fake:blob=zero4"]),
+    ])
+    settings.save_settings(engine="flowseal2", strategy={"base": "B", "picks": {"tcp:443:list-google": "C"}})
+    monkeypatch.setattr(strategies2, "load_all", lambda: [base, other])
+    assert tester.chosen_strategy() is base
+
+
+def test_telegram_ipset_targets_are_grouped_with_ipset_profiles(tmp_path, monkeypatch):
+    import socket
+    monkeypatch.setattr(paths, "LISTS", tmp_path)
+    monkeypatch.setattr(tester, "_domains", lambda name: set())
+    (tmp_path / "ipset-telegram.txt").write_text("149.154.167.0/24\n", encoding="utf-8")
+    monkeypatch.setattr(socket, "gethostbyname", lambda h: "149.154.167.50")
+    assert (tester.target_group(tester.Target("TelegramDC2", "tcp://149.154.167.50:443"))
+            == "tcp:80,443,8443:ipset-all")

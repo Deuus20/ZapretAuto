@@ -1,6 +1,7 @@
 """Environment diagnostics for winws/WinDivert."""
 import ctypes
 import json
+import os
 import re
 import subprocess
 import time
@@ -14,6 +15,28 @@ from . import paths, vendorcheck
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
 CONFLICT = ["GoodbyeDPI", "Killer", "SmartByte", "TracSrvWrapper", "discordfix_zapret", "winws1"]  # winws2 is our 2.x engine
 SERVICES = ("BFE", "zapret", "WinDivert", *CONFLICT)
+def system_exe(name: str) -> str:
+    """Full path of a Windows system utility.
+
+    Bare names are looked up in PATH, and the current user can put a file into a user-writable PATH directory:
+    a planted sc.exe/taskkill.exe/powershell.exe would run with the program's administrator rights."""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    parts = (("System32", "WindowsPowerShell", "v1.0", "powershell.exe") if name.lower() == "powershell.exe"
+             else ("System32", name))
+    return str(Path(root).joinpath(*parts))
+def ps_env() -> dict[str, str]:
+    """Environment for a child PowerShell: PSModulePath only from system folders.
+
+    A user-writable module directory lets a planted module (e.g. ScheduledTasks) run inside the elevated
+    PowerShell our diagnostics, DNS fixes and autostart task rely on."""
+    env = dict(os.environ)
+    root = env.get("SystemRoot") or env.get("WINDIR") or r"C:\Windows"
+    modules = [str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")]
+    pf = env.get("ProgramFiles")
+    if pf:
+        modules.append(str(Path(pf) / "WindowsPowerShell" / "Modules"))
+    env["PSModulePath"] = os.pathsep.join(modules)
+    return env
 # Скрипты PowerShell лежат только здесь, а вызывающий код передаёт имя, а не текст: подставленная снаружи строка
 # не может стать кодом (находка 15 отчёта). Состояние всех служб читается одним вызовом, раньше на каждый
 # прогон диагностики уходило 10 процессов вместо одного.
@@ -67,15 +90,16 @@ def _decode(b: bytes, oem: int | None = None) -> str:
         except UnicodeDecodeError:
             continue
     return b.decode("utf-8", "replace")
-def _run(args: list[str], timeout=20) -> tuple[int, str]:
+def _run(args: list[str], timeout=20, env: dict | None = None) -> tuple[int, str]:
     try:
-        r = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NOWIN)
+        r = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NOWIN, env=env)
         return r.returncode, _decode(r.stdout) + _decode(r.stderr)
     except Exception as e:  # noqa: BLE001
         return -1, str(e)
 def _ps(name: str) -> tuple[int, str]:
     """Запустить один из SCRIPTS по имени. Текст команды берётся только оттуда."""
-    return _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", SCRIPTS[name]])
+    return _run([system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", SCRIPTS[name]],
+                env=ps_env())
 def _env() -> dict:
     """Службы, TCP timestamps и DoH одним вызовом PowerShell. Пусто, если JSON не разобрался: тогда
     run_checks спрашивает то же по отдельности, как раньше."""
@@ -458,7 +482,7 @@ def _write_hosts(lines: list[str], bom: bool) -> None:
     except OSError:
         time.sleep(0.3)  # файл на миг занят (антивирус, другой установщик): одна повторная попытка
         os.replace(tmp, p)
-    _run(["ipconfig", "/flushdns"])
+    _run([system_exe("ipconfig.exe"), "/flushdns"])
 def _strip_block(lines: list[str]) -> list[str]:
     if HOSTS_END not in (ln.strip() for ln in lines):  # end marker lost (edited by hand): drop only our markers,
         return [ln for ln in lines if ln.strip() != HOSTS_BEGIN]  # never the user's lines after it
@@ -508,7 +532,7 @@ def _discord_caches() -> list:
 def _clear_discord_cache() -> str:
     import shutil
     for exe in DISCORD_BUILDS.values():
-        _run(["taskkill", "/F", "/IM", exe])
+        _run([system_exe("taskkill.exe"), "/F", "/IM", exe])
     import time
     time.sleep(1)  # let Discord release its files
     left = []
@@ -565,9 +589,9 @@ def _remove_windivert() -> str:
     if _own_windivert():
         return ("служба WinDivert используется самой программой (слежение за играми), удалять её не нужно, "
                 "она остановится вместе с программой")
-    lines = [_svc_msg("Остановка службы WinDivert", *_run(["sc", "stop", "WinDivert"]))]
+    lines = [_svc_msg("Остановка службы WinDivert", *_run([system_exe("sc.exe"), "stop", "WinDivert"]))]
     for name in ("WinDivert", "WinDivert14"):
-        rc, out = _run(["sc", "delete", name])
+        rc, out = _run([system_exe("sc.exe"), "delete", name])
         if rc == 1060:  # not installed: nothing to delete
             continue
         lines.append(_svc_msg(f"Удаление службы {name}", rc, out))
@@ -604,7 +628,7 @@ def _windivert_config() -> tuple[int, str, bool] | None:
 
 def _windivert_running() -> bool:
     """Загружен ли драйвер. `sc query`: слово RUNNING в выводе не переводится на другие языки."""
-    rc, out = _run(["sc", "query", "WinDivert"])
+    rc, out = _run([system_exe("sc.exe"), "query", "WinDivert"])
     return rc == 0 and re.search(r"\bRUNNING\b", out) is not None
 
 
@@ -631,7 +655,7 @@ def _windivert_holders() -> list[str]:
 
 def _windivert_wait_delete() -> tuple[bool, str]:
     """Служба помечена на удаление: Windows иногда доделывает это за секунду, иногда только при загрузке."""
-    rc, out = _run(["sc", "delete", "WinDivert"])
+    rc, out = _run([system_exe("sc.exe"), "delete", "WinDivert"])
     deleted = "Служба WinDivert удалена, WinDivert поставит её заново при запуске обхода."
     if rc == 0:
         return True, deleted
@@ -661,9 +685,9 @@ def repair_windivert() -> tuple[bool, str]:
         return _windivert_wait_delete()
     lines: list[str] = []
     if st.start == "отключена":
-        rc, out = _run(["sc", "config", "WinDivert", "start=", "demand"])
+        rc, out = _run([system_exe("sc.exe"), "config", "WinDivert", "start=", "demand"])
         lines.append(_svc_msg("Тип запуска службы WinDivert: вручную", rc, out))
-    rc, out = _run(["sc", "start", "WinDivert"])
+    rc, out = _run([system_exe("sc.exe"), "start", "WinDivert"])
     if rc == 0:
         return True, "\n".join(lines + ["Служба WinDivert запущена."])
     lines.append(_svc_msg("Запуск службы WinDivert", rc, out))
@@ -692,8 +716,8 @@ def apply_fix(fix_id: str) -> str:
         except OSError as e:
             return f"не удалось: {e}"
     cmds = {
-        "tcp_timestamps": [["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"]],
-        "stop_zapret_service": [["sc", "stop", "zapret"]],
+        "tcp_timestamps": [[system_exe("netsh.exe"), "interface", "tcp", "set", "global", "timestamps=enabled"]],
+        "stop_zapret_service": [[system_exe("sc.exe"), "stop", "zapret"]],
     }
     if fix_id not in cmds:
         return f"неизвестное исправление: {fix_id}"

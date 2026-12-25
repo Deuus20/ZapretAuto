@@ -47,3 +47,11 @@ def test_release_is_split_into_build_and_publish():
     assert {"build", "publish"} <= set(d["jobs"])
     assert d["jobs"]["publish"].get("environment") == "release"
     assert d["permissions"] == {"contents": "read"}  # запись, только у publish
+
+
+def test_codeql_init_and_analyze_use_one_version():
+    """Dependabot приносит init и analyze отдельными PR, но CodeQL требует одну версию на все шаги."""
+    text = (ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
+    versions = re.findall(r"github/codeql-action/(?:init|analyze)@([0-9a-f]{40})", text)
+    assert len(versions) == 2, "в codeql.yml должны быть шаги init и analyze"
+    assert len(set(versions)) == 1, "init и analyze CodeQL должны быть одной версии"

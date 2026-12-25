@@ -2,7 +2,6 @@
 import logging
 import os
 import re
-import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -186,7 +185,27 @@ def parse_bat(path: Path) -> Strategy:
     m = re.search(r'winws\.exe"\s+(.*)', text)
     if not m:
         raise ValueError(f"no winws command in {path.name}")
-    tokens = shlex.split(m.group(1).replace("^!", "!"), posix=False)
+    def _split(line: str) -> list[str]:
+        """Разбить командную строку .bat с учётом кавычек, но без слэшей-экранов POSIX.
+
+        В .bat кавычки держат пробелы (--name="Domain Quic"), а обратные слэши - обычные символы
+        (C:\\Windows\\...): shlex с posix=True съел бы их, а posix=False развалил бы значение с пробелом."""
+        out, cur, quoted, have = [], [], False, False
+        for c in line:
+            if c == '"':
+                quoted = not quoted
+                have = True
+            elif c.isspace() and not quoted:
+                if have:
+                    out.append("".join(cur))
+                    cur, have = [], False
+            else:
+                cur.append(c)
+                have = True
+        if have:
+            out.append("".join(cur))
+        return out
+    tokens = _split(m.group(1).replace("^!", "!"))
     wf_tcp = wf_udp = GAME_OFF
     profiles, cur = [], []
     for t in tokens:
@@ -318,7 +337,8 @@ def to_bat(s: Strategy) -> str:
     for i, p in enumerate(s.profiles):
         if i:
             parts.append("--new")
-        parts.extend(p.args)
+        # значение с пробелом (--name="Domain Quic") при обратном разборе должно остаться одним аргументом
+        parts.extend(f'"{a}"' if any(c.isspace() for c in a) else a for a in p.args)
     return ("@echo off\r\nchcp 65001 > nul\r\n:: собран в ZapretAuto (ручной микс)\r\n"
             f'"%BIN%winws.exe" {" ".join(parts)}\r\n')
 

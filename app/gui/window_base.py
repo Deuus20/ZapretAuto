@@ -55,6 +55,7 @@ class WindowBase(QWidget):
     _tg_advised: Any
     _timer: Any
     _title_bar: Any
+    _update_version_label: Any
     _update_deferred: Any
     _vpn_was: Any
     _wd_repaired_at: Any

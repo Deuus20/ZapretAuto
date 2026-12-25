@@ -82,12 +82,24 @@ def first_run() -> bool:
 
 
 def migrate() -> None:
-    """Привести старые настройки к выбору движка: strategy -> strategy_zapret1, убрать zapret2."""
+    """Привести старые настройки к выбору движка: strategy -> strategy_zapret1, убрать zapret2.
+
+    У каждого движка свой последний выбор (`strategy_zapret1`, `strategy_flowseal2`) и свой «Авто»
+    (`auto_choice_<engine>`). Пока движок активен, свежий выбор лежит в `strategy`, поэтому его копия
+    обновляется здесь: иначе последний ручной выбор 2.0.0 терялся при возврате на 1.10.4."""
     with _lock:
         d = load_settings()
         if not d:
             return
         changed = False
+        auto = d.pop("auto_choice", None)  # old builds stored one shared «Авто» for both engines
+        if auto is not None:
+            changed = True
+        raw_engine = d.get("engine")
+        active = raw_engine if isinstance(raw_engine, str) and raw_engine in ENGINE_KEYS else "zapret1"
+        if isinstance(d.get("strategy"), dict) and d["strategy"] and d.get(ENGINE_KEYS[active]) != d["strategy"]:
+            d[ENGINE_KEYS[active]] = d["strategy"]
+            changed = True
         if not d.get("engine_default_1"):
             if d.get("engine") == "flowseal2":
                 if "strategy" in d and "strategy_flowseal2" not in d:
@@ -110,6 +122,31 @@ def migrate() -> None:
             changed = True
         elif d.get("engine") not in ENGINE_KEYS:
             d["engine"] = "zapret1"
+            changed = True
+        if isinstance(auto, dict) and auto:
+            # A single old «Авто» belongs to the engine whose saved strategy equals it; the active engine
+            # wins ties. Per-engine value already present is newer: never overwrite it.
+            owners = [e for e, key in ENGINE_KEYS.items() if d.get(key) == auto]
+            eng = raw_engine if isinstance(raw_engine, str) and raw_engine in ENGINE_KEYS else "zapret1"
+            raw_owner = d.get("last_pick_engine")
+            if eng in owners:  # the active strategy is this auto pick: a crash before the GUI mirrored it
+                owner = eng
+            elif isinstance(raw_owner, str) and raw_owner in ENGINE_KEYS:
+                owner = raw_owner
+            elif owners:
+                owner = owners[0]
+            else:
+                owner = eng
+            key = f"auto_choice_{owner}"
+            if not d.get(key):
+                d[key] = auto
+                changed = True
+            if d.get("last_pick_engine") != owner:
+                d["last_pick_engine"] = owner
+                changed = True
+        elif d.get("last_pick") and not d.get("last_pick_engine"):
+            # A pick from before engine selection belongs to 1.x: 2.0.0 did not exist then.
+            d["last_pick_engine"] = raw_engine if isinstance(raw_engine, str) and raw_engine in ENGINE_KEYS else "zapret1"
             changed = True
         if "strategy" in d and "strategy_zapret1" not in d:
             d["strategy_zapret1"] = d["strategy"]

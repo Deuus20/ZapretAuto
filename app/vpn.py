@@ -5,6 +5,7 @@ import subprocess
 import psutil
 
 from . import paths
+from .diag import system_exe
 
 CREATE_NO_WINDOW = 0x08000000
 VPN_RE = re.compile(r"vpn|wireguard|amnezia|outline|nekoray|hiddify|openvpn|warp|^(wg|tun|tap)\d*$|\b(tun|tap)\b",
@@ -22,7 +23,7 @@ def is_vpn_proc(name: str) -> bool:
 def _routes() -> list[tuple[str, str, str, str]]:
     """IPv4 routes from `route print -4`: (dest, mask, gateway, interface ip)."""
     try:
-        out = subprocess.run(["route", "print", "-4"], capture_output=True, text=True, timeout=5,
+        out = subprocess.run([system_exe("route.exe"), "print", "-4"], capture_output=True, text=True, timeout=5,
                              creationflags=CREATE_NO_WINDOW).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -98,12 +99,12 @@ def restart_discord() -> list[str]:
         if n in names and p.info["exe"]:
             exes[n] = p.info["exe"]  # renderer/GPU helpers share the exe
     for n in exes:
-        subprocess.run(["taskkill", "/F", "/T", "/IM", n], capture_output=True, timeout=10,
+        subprocess.run([system_exe("taskkill.exe"), "/F", "/T", "/IM", n], capture_output=True, timeout=10,
                        creationflags=CREATE_NO_WINDOW)
     end = time.time() + 5
     while exes and time.time() < end and any((p.info["name"] or "").lower() in exes
                                              for p in psutil.process_iter(["name"])):
         time.sleep(0.3)
     for exe in exes.values():
-        subprocess.Popen(["explorer.exe", exe], creationflags=CREATE_NO_WINDOW)
+        subprocess.Popen([system_exe("explorer.exe"), exe], creationflags=CREATE_NO_WINDOW)
     return list(exes)

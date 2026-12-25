@@ -251,10 +251,18 @@ class ActionsMixin(WindowBase):
 
     # ---------- engine selection ----------
     def on_engine_choice(self, _i: int = 0):
-        """Кнопка рядом с выбором: переключиться на выбранный движок."""
+        """Подсказка под списком относится к выбранному движку, а не к активному: иначе «Версия 1.10.4»
+        рядом с выбранным 2.0.0 выглядела как уже включённый 2.0.0."""
         if not hasattr(self, "engine_combo"):
             return
         self.btn_engine.setText("Переключить")
+        chosen = enginemod.normalize(self.engine_combo.currentData())
+        if chosen == enginemod.FLOWSEAL2 and not engine2.installed():
+            self.lbl_engine.setText("Flowseal 2.0.0 не установлен в этой сборке")
+        elif chosen != self.engine:
+            self.lbl_engine.setText(f"Будет включён: {enginemod.title(chosen)}")
+        else:
+            self.lbl_engine.setText(f"Версия {enginemod.version(self.engine)}")
 
     def _engine_action(self):
         if not hasattr(self, "engine_combo"):
@@ -262,17 +270,31 @@ class ActionsMixin(WindowBase):
         self.switch_engine(self.engine_combo.currentData())
 
     def _sync_engine_ui(self):
+        """Вернуть карточку движка к реальному состоянию: combo = активный движок, подпись = его версия.
+
+        Вызывается только при постройке окна, старте и фактическом переключении. refresh() каждые 2 с
+        этого не делает: иначе выбранный в списке 2.0.0 сбрасывался до нажатия «Переключить»."""
         if not hasattr(self, "engine_combo"):
             return
         i = self.engine_combo.findData(self.engine)
         self.engine_combo.blockSignals(True)
         self.engine_combo.setCurrentIndex(max(i, 0))
         self.engine_combo.blockSignals(False)
-        if self.engine == enginemod.FLOWSEAL2 and not engine2.installed():
-            self.lbl_engine.setText("2.0.0 не установлен в этой сборке")
-        else:
-            self.lbl_engine.setText(f"Версия {enginemod.version(self.engine)}")
         self.on_engine_choice()
+        self._update_version_label()
+        if hasattr(self, "page_mix"):
+            # Ручной микс собирает пресеты 1.x: для 2.0.0 он несовместим и недоступен с пояснением.
+            manual = self.engine != enginemod.FLOWSEAL2
+            self.tabs.setTabVisible(self.tabs.indexOf(self.page_mix), manual)
+        if hasattr(self, "btn_mix"):
+            manual = self.engine != enginemod.FLOWSEAL2
+            self.btn_mix.setEnabled(manual and not self.busy)  # 2.0.0: недоступна, текст и подсказка объясняют
+            self.btn_mix.setText("Собрать микс вручную…" if manual else "Микс вручную (только 1.10.4)")
+            self.btn_mix.setToolTip(
+                "Взять Discord из одной стратегии, YouTube из другой, игры из третьей. Откроется страница "
+                "«Микс», результат сохранится пресетом «свой: …»." if manual else
+                "Ручной микс доступен только для Flowseal 1.10.4: пресеты 1.x несовместимы с 2.0.0. "
+                "Для 2.0.0 микс собирается автоматически во время подбора.")
 
     def switch_engine(self, engine: str):
         """Переключить движок: остановить старый, сохранить его стратегию, запустить новый."""
@@ -293,14 +315,28 @@ class ActionsMixin(WindowBase):
                     != QMessageBox.StandardButton.Yes:
                 self._sync_engine_ui()
                 return
+            # The modal dialog runs a nested event loop: a timer could start a pick, diagnostics or a fix
+            # while it was open. Finishing the switch now would run that job under another engine and save
+            # its result to the wrong engine's strategy. Re-check the guard after the dialog.
+            if self.busy or self._diag_running or self._fix_busy:
+                self.log("переключение движка отложено: идёт подбор или диагностика")
+                self._sync_engine_ui()
+                return
+            if engine == self.engine:
+                self._sync_engine_ui()
+                return
         old = self.engine
         old_choice = self.settings.get("strategy") or {}
+        old_auto = self._auto_choice()  # «Авто» старого движка: sync before the switch drops the active copy
         new_choice = self.settings.get(enginemod.STRATEGY_KEYS[engine]) or {}
         was = self.runner.running or self._expect_running
         self._expect_running = False
+        self._health_fails = 0  # судим о новом движке по новым проверкам, а не по сбоям старого
         self.runner.stop()
-        self.save(engine=engine, engine_choice_made=True,
-                  **{enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice})
+        kw: dict = {enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice}
+        if old_auto:
+            kw[self._auto_key(old)] = old_auto
+        self.save(engine=engine, engine_choice_made=True, **kw)
         self.settings = tester.load_settings()
         self.engine = engine
         self.runner = enginemod.runner(engine)
@@ -328,6 +364,7 @@ class ActionsMixin(WindowBase):
             stats.record("start")
             self.error = ""
             self._expect_running = True
+            self._health_fails = 0  # прежние сбои относились к другому запуску/движку
         except Exception as e:  # noqa: BLE001
             self.log(f"ошибка запуска: {e}")
             self.error = "Не удалось запустить обход. Откройте раздел «Диагностика» → «Найти проблемы»."
@@ -372,6 +409,7 @@ class ActionsMixin(WindowBase):
         if self.busy or not self.runner.running:
             return
         self._expect_running = False
+        self._health_fails = 0
         self.runner.stop()
         stats.record("stop")
         self._resume_at = time.time() + minutes * 60
@@ -586,6 +624,8 @@ class ActionsMixin(WindowBase):
         return w
 
     def check_access(self, notify: bool = False):
+        if self.busy:
+            return  # подбор/обновление останавливает обход: проверка увидит его выключенным и соврёт
         if self._diag_running or self._fix_busy:
             return  # проверка доступа во время диагностики видит выключенный обход и врёт
         if getattr(self, "_check_running", False):  # уже идёт: второй прогон только испортил бы результат
@@ -760,6 +800,7 @@ class ActionsMixin(WindowBase):
         self._resume_at = 0  # a manual on/off cancels a timed pause
         if self.runner.running:
             self._expect_running = False
+            self._health_fails = 0
             self.runner.stop()
             stats.record("stop")
             self.set_chips({})
@@ -768,14 +809,38 @@ class ActionsMixin(WindowBase):
         elif not self.start_runner() and not self.settings.get("strategy"):
             self.ask_autopick()
 
+    def _auto_key(self, engine: str | None = None) -> str:
+        """Settings key of the «Авто» result of an engine: 1.x and 2.0 must not restore each other's pick."""
+        return f"auto_choice_{engine or self.engine}"
+
     def _auto_choice(self) -> dict | None:
-        """Result of the last auto-pick (a single strategy or a mix). Older versions did not store it: then the
-        current strategy counts as auto when it came from a pick (last_pick present) or is a mix."""
-        c = self.settings.get("auto_choice")
+        """Result of the last auto-pick of the active engine (a single strategy or a mix).
+
+        A shared legacy `auto_choice` is honoured while the last pick is known to belong to this engine (or the
+        owner is not recorded yet): old builds had one value for both engines, and using it after a switch restored
+        the other engine's pick. Migration moves it to the per-engine key. Older still versions did not store it:
+        then the current strategy counts as auto when it came from a pick (last_pick present) or is a mix."""
+        c = self.settings.get(self._auto_key())
         if c:
             return c
         cur = self.settings.get("strategy")
+        legacy = self.settings.get("auto_choice")
+        owner = self.settings.get("last_pick_engine")
+        if legacy and (owner is None or owner == self.engine):
+            return legacy
+        # last_pick is global, like the legacy auto_choice: it only vouches for the engine that made that pick.
+        # Without this check a manual strategy of the other engine showed as «Авто» right after a switch.
+        if (owner or "zapret1") != self.engine:
+            return None
         return cur if cur and (self.settings.get("last_pick") or cur.get("picks")) else None
+
+    def _store_strategy(self, choice: dict, auto: bool = False) -> None:
+        """Save the active engine's strategy. `strategy` is what runs now, `strategy_<engine>` is what returns
+        after switching away and back; auto=True also remembers the choice as this engine's «Авто»."""
+        kw = {enginemod.STRATEGY_KEYS[self.engine]: choice}
+        if auto:
+            kw[self._auto_key()] = choice
+        self.save(strategy=choice, **kw)
 
     def on_combo(self, i):
         if i == 0:
@@ -785,9 +850,9 @@ class ActionsMixin(WindowBase):
                                         "Нажмите «Подобрать лучшую стратегию».")
                 self.refresh()
                 return
-            self.save(strategy=auto)
+            self._store_strategy(auto, auto=True)
         else:
-            self.save(strategy={"base": self.combo.itemText(i), "picks": {}})
+            self._store_strategy({"base": self.combo.itemText(i), "picks": {}})
         if self.runner.running:
             self.start_runner()
         self.refresh()
@@ -805,8 +870,8 @@ class ActionsMixin(WindowBase):
         if not names and self.engine == enginemod.FLOWSEAL2:
             self.log("у Flowseal 2.0.0 нет разобранных стратегий: проверьте установку движка")
         base = (self.settings.get("strategy") or {}).get("base")
-        if base and base not in names:  # файл пресета удалили мимо приложения: ссылка на него мертва
-            self.save(strategy={})
+        if names and base and base not in names:  # файл пресета удалили мимо приложения: ссылка на него мертва
+            self._store_strategy({})
             self.log(f"стратегия {base} больше не найдена: выберите другую в списке")
 
     def add_preset(self):
@@ -831,6 +896,13 @@ class ActionsMixin(WindowBase):
 
     def open_mix_page(self):
         """Ручной микс живёт на отдельной странице: в диалоге длинные группы наезжали друг на друга."""
+        if self.engine == enginemod.FLOWSEAL2:
+            msg = ("Ручной микс доступен только для Flowseal 1.10.4: пресеты 1.x несовместимы с 2.0.0. "
+                   "Для 2.0.0 микс собирается автоматически во время подбора стратегии.")
+            self.log(msg)
+            if self.isVisible():
+                QMessageBox.information(self, "Микс", msg)
+            return
         c = self.settings.get("strategy") or {}
         self.page_mix.reload(c.get("base"), c.get("picks"))
         self.tabs.setCurrentWidget(self.page_mix)
@@ -866,29 +938,29 @@ class ActionsMixin(WindowBase):
     def on_mix_deleted(self, name: str):
         """Пресет удалён: перечитать список и убрать ссылки на него из сохранённых комбинаций."""
         self.reload_strategies()
-        auto = self.settings.get("auto_choice")
+        auto = self.settings.get(self._auto_key())
         if auto and self._preset_used(auto, name):  # на него мог опираться «Авто» (результат подбора)
-            self.save(auto_choice=self._without_preset(dict(auto), name) or {})
+            self.save(**{self._auto_key(): self._without_preset(dict(auto), name) or {}})
         c = self.settings.get("strategy") or {}
         if not self._preset_used(c, name):
             self.refresh()
             return
         if c.get("base") != name:  # была замена группы: она снова берётся из основы
-            self.save(strategy=self._without_preset(dict(c), name) or {})
+            self._store_strategy(self._without_preset(dict(c), name) or {})
             self.log(f"пресет {name} удалён: эта группа снова из основы")
             if self.runner.running and not self.busy:
                 self.start_runner()
             self.refresh()
             return
         auto = self._auto_choice()
-        if auto and auto.get("base") in {s.name for s in strategies.load_all()} \
+        if auto and auto.get("base") in {s.name for s in enginemod.strategies_for(self.engine)} \
                 and not self._preset_used(auto, name):
-            self.save(strategy=auto, auto_choice=auto)
+            self._store_strategy(auto, auto=True)
             self.log(f"пресет {name} удалён, включена прежняя комбинация")
             if self.runner.running and not self.busy:
                 self.start_runner()
         else:
-            self.save(strategy={})
+            self._store_strategy({})
             self.log(f"пресет {name} удалён: выберите стратегию в списке")
         self.refresh()
 
@@ -901,7 +973,11 @@ class ActionsMixin(WindowBase):
 
     def report_menu(self):
         """Открыть меню отчёта под кнопкой «Отчёт…»."""
-        self._report_actions().exec(self.btn_report.mapToGlobal(QPoint(0, self.btn_report.height() + 4)))
+        m = self._report_actions()
+        try:
+            m.exec(self.btn_report.mapToGlobal(QPoint(0, self.btn_report.height() + 4)))
+        finally:
+            m.deleteLater()  # a new QMenu per click was left for the app's lifetime (one per report)
 
     def on_checks_saved(self, cfg: dict):
         """Карточка «Проверки» изменилась: сохранить и обновить плашки (одним прогоном на серию правок)."""
@@ -937,7 +1013,9 @@ class ActionsMixin(WindowBase):
     def on_check(self, key, v):
         self.save(**{key: v})
         if key == "autostart":
-            self.set_autostart(v)
+            if v and not self.set_autostart(v) and self.isVisible():
+                QMessageBox.information(self, "Автозапуск", "Автозапуск не включён.\n\n" +
+                                        (getattr(self, "_autostart_error", "") or "Подробности в журнале."))
         elif key == "game_watch":
             self.start_watcher() if v else self.stop_watcher()
         elif key == "telegram":
@@ -973,6 +1051,33 @@ class ActionsMixin(WindowBase):
             self.start_runner()  # the filter ports are fixed at start
 
     @staticmethod
+    def autostart_blocked_reason() -> str | None:
+        """Почему нельзя создавать задачу автозапуска с правами администратора, или None.
+
+        Задача регистрируется с RunLevel Highest. Если запускаемый файл лежит в папке, куда может писать обычный
+        пользователь (портативная копия в профиле, Рабочий стол, временная папка), любой процесс этого
+        пользователя может подменить exe и получить администратора при входе в Windows. Поэтому задача — только
+        для установленной копии из защищённой системной папки (Program Files / Windows), не для портативной и
+        не при запуске из исходников. ACL целевой папки отдельно не читаем: в Program Files есть ACE
+        TrustedInstaller, из-за которого проверка «кто может писать» даёт ложное «может писать» даже там."""
+        import os
+        if not getattr(sys, "frozen", False):
+            return ("автозапуск доступен только установленной версии ZapretAuto: задача с правами администратора "
+                    "не создаётся для запуска из исходников. Установите программу в Program Files.")
+        if paths.PORTABLE:
+            return ("портативная копия не создаёт задачу автозапуска с правами администратора: из пользовательской "
+                    "папки это небезопасно. Установите ZapretAuto в Program Files — или запускайте вручную.")
+        root = Path(sys.executable).resolve().parent
+        trusted = [Path(os.environ.get("ProgramFiles") or r"C:\Program Files"),
+                   Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"),
+                   Path(os.environ.get("SystemRoot") or r"C:\Windows")]
+        if not any(root == t.resolve() or t.resolve() in root.parents for t in trusted):
+            return ("программа запускается из папки, доступной для записи обычному пользователю, а задача "
+                    "автозапуска создаётся с правами администратора: из такой папки это небезопасно. "
+                    "Установите ZapretAuto в Program Files — или запускайте вручную.")
+        return None
+
+    @staticmethod
     def autostart_command() -> list[str]:
         """PowerShell that (re)creates the logon task. Not schtasks /Create: its defaults kill the task after 72 h
         (the app runs for weeks), don't start it on battery and stop it when a laptop is unplugged."""
@@ -991,12 +1096,46 @@ class ActionsMixin(WindowBase):
               f"$p = New-ScheduledTaskPrincipal -UserId {q(user)} -LogonType Interactive -RunLevel Highest; "
               f"Register-ScheduledTask -TaskName {q(TASK)} -Action $a -Trigger $t -Settings $s -Principal $p "
               "-Force | Out-Null")
-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
+        return [diag.system_exe("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
 
-    def set_autostart(self, on: bool):
-        cmd = self.autostart_command() if on else ["schtasks", "/Delete", "/F", "/TN", TASK]
-        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
-        self.log(f"автозапуск {'вкл' if on else 'выкл'}: " + ("ок" if r.returncode == 0 else (r.stderr or r.stdout).strip()))
+    def _autostart_off(self):
+        """Задачу не создали: не оставлять галочку и настройку включёнными."""
+        try:
+            self.save(autostart=False)
+        except OSError as e:  # занятый settings.json не должен ронять старт программы
+            self.log(f"не удалось сохранить настройку автозапуска: {e}")
+        cb = getattr(self, "cb", {}).get("autostart")
+        if cb is not None and cb.isChecked():
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+
+    def set_autostart(self, on: bool) -> bool:
+        self._autostart_error = ""
+        if on:
+            blocked = self.autostart_blocked_reason()
+            if blocked:
+                self._autostart_error = blocked
+                self.log("автозапуск не включён: " + blocked)
+                self._autostart_off()
+                return False
+        cmd = (self.autostart_command() if on
+               else [diag.system_exe("schtasks.exe"), "/Delete", "/F", "/TN", TASK])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000,
+                               env=diag.ps_env() if on else None)
+        except OSError as e:
+            self.log(f"автозапуск {'вкл' if on else 'выкл'}: не удалось запустить ({e})")
+            if on:
+                self._autostart_error = f"не удалось запустить PowerShell: {e}"
+                self._autostart_off()
+            return False
+        ok = r.returncode == 0
+        self.log(f"автозапуск {'вкл' if on else 'выкл'}: " + ("ок" if ok else (r.stderr or r.stdout).strip()))
+        if on and not ok:
+            self._autostart_error = (r.stderr or r.stdout).strip() or "PowerShell вернул ошибку"
+            self._autostart_off()
+        return ok
 
     def ask_autopick(self):
         self.show_window()
@@ -1051,10 +1190,14 @@ class ActionsMixin(WindowBase):
     def _autopick_done(self, res):
         self.busy = False
         before = (self.settings.get("strategy") or {})
+        before_pick = self.settings.get("last_pick")
         self.settings = tester.load_settings()
         after = self.settings.get("strategy") or {}
         if after:  # запомнить выбор именно для этого движка: при переключении он вернётся
-            self.save(**{enginemod.STRATEGY_KEYS[self.engine]: after})
+            # «Авто» тоже своё у каждого движка: результат подбора 2.0.0 не должен вернуться на 1.10.4
+            self._store_strategy(after, auto=bool(res))
+        if self.settings.get("last_pick") != before_pick:
+            self.save(last_pick_engine=self.engine)  # кому принадлежит общий last_pick (подсказка для «Авто»)
         if res and after != before:
             stats.record("switch", to=after.get("base", "?") + (" + микс" if after.get("picks") else ""))
         cancelled = self._cancel
@@ -1186,4 +1329,3 @@ class ActionsMixin(WindowBase):
                                 "Программа будет тихо стартовать в трее, и Discord/YouTube заработают сразу "
                                 "после включения компьютера.") == QMessageBox.StandardButton.Yes:
             self.cb["autostart"].setChecked(True)  # saves the setting and creates the task
-

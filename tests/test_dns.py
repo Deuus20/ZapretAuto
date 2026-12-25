@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from app import dns
+from app import diag, dns
 
 
 def _response(qid: int, name: str, ips: tuple[str, ...], flags: int = 0x8180) -> bytes:
@@ -102,14 +102,15 @@ def test_apply_sets_dns_and_verifies(monkeypatch):
     monkeypatch.setattr(dns, "current", lambda alias=None: list(state["current"]))
     def run(args, timeout=20):
         cmds.append(args)
-        if args[:5] == ["netsh", "interface", "ipv4", "set", "dnsservers"]:
+        if args[0] == diag.system_exe("netsh.exe") and args[1:5] == ["interface", "ipv4", "set", "dnsservers"]:
             state["current"] = [args[7].split("=", 1)[1]]
         return 0, ""
     monkeypatch.setattr("app.diag._run", run)
     ok, msg = dns.apply(["1.1.1.1", "1.0.0.1"])
     assert ok and "1.1.1.1" in msg
-    assert ["ipconfig", "/flushdns"] in cmds
-    add = [c for c in cmds if c[:5] == ["netsh", "interface", "ipv4", "add", "dnsservers"]]
+    assert [diag.system_exe("ipconfig.exe"), "/flushdns"] in cmds
+    add = [c for c in cmds if c[0] == diag.system_exe("netsh.exe")
+           and c[1:5] == ["interface", "ipv4", "add", "dnsservers"]]
     assert add and add[0][6] == "address=1.0.0.1"
 
 

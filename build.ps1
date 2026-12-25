@@ -15,6 +15,10 @@ Remove-Item $bt -Recurse -Force -ErrorAction SilentlyContinue
   --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtQuick `
   --exclude-module PySide6.QtQml --exclude-module PySide6.QtPdf --exclude-module PySide6.QtSvg `
   --exclude-module PySide6.QtOpenGL --exclude-module PySide6.QtVirtualKeyboard `
+  --exclude-module PIL --exclude-module rich --exclude-module pygments --exclude-module markdown_it `
+  --exclude-module mdurl --exclude-module chardet --exclude-module defusedxml --exclude-module attrs `
+  --exclude-module attr --exclude-module packaging --exclude-module setuptools --exclude-module wheel `
+  --exclude-module typing_extensions `
   main.py
 if ($LASTEXITCODE -ne 0) { throw "pyinstaller failed" }
 $q = 'dist\ZapretAuto\_internal\PySide6'

@@ -140,6 +140,7 @@ def test_gui_auto_item_returns_to_last_pick(tmp_path, monkeypatch):
     settings._cache = None
     settings.save_settings(strategy={"base": "ALT8", "picks": {}}, auto_choice={"base": "ALT8", "picks": {}},
                            ipset_updated=time.time())
+    settings.migrate()  # main.py moves the shared legacy auto_choice to the per-engine key at startup
     from PySide6.QtWidgets import QApplication, QMessageBox
     app = QApplication.instance() or QApplication([])
     from app.gui.window import MainWindow
@@ -1449,3 +1450,270 @@ def test_site_check_restores_bind(monkeypatch):
 def test_site_check_without_bypass_explains():
     from app.gui import window
     assert "включите обход" in window._site_check("example.com", False)
+
+
+def test_gui_engine_combo_survives_refresh_and_switches(tmp_path, monkeypatch):
+    """Выбранный в списке 2.0.0 не сбрасывается каждые 2 с; «Переключить» действительно переключает."""
+    from app import engine, engine2
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        started = []
+        monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)  # no real winws in tests
+        i2 = w.engine_combo.findData(engine.FLOWSEAL2)
+        assert i2 >= 0
+        w.engine_combo.setCurrentIndex(i2)
+        assert w.engine_combo.currentData() == engine.FLOWSEAL2
+        w.refresh()
+        w.refresh()
+        assert w.engine_combo.currentData() == engine.FLOWSEAL2  # refresh не сбрасывает выбор
+        w._engine_action()
+        assert w.engine == engine.FLOWSEAL2 and settings.load_settings()["engine"] == engine.FLOWSEAL2
+        assert w.engine_combo.currentData() == engine.FLOWSEAL2
+        assert w.combo.findText("EXP") >= 0  # список стратегий взят у активного 2.0.0
+        assert "2.0.0" in w.lbl_ver.text() and "1.10.4" not in w.lbl_ver.text()
+        w.engine_combo.setCurrentIndex(w.engine_combo.findData(engine.ZAPRET1))
+        w._engine_action()
+        assert w.engine == engine.ZAPRET1 and settings.load_settings()["engine"] == engine.ZAPRET1
+    finally:
+        _close(app, w)
+
+
+def test_gui_startup_reloads_strategies_of_active_engine(tmp_path, monkeypatch):
+    from app import engine, engine2, tester
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    monkeypatch.setattr(engine, "installed", lambda e: True)
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False, autostart=False,
+                  engine="flowseal2", engine_choice_made=True, engine_default_1=True)
+    try:
+        monkeypatch.setattr(tester, "chosen_strategy", lambda *a, **k: object())
+        started = []
+        monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)
+        w.startup()
+        names = [w.combo.itemText(i) for i in range(w.combo.count())]
+        assert names[0].startswith("Авто") and "EXP" in names and "ALT14" in names  # 2.0.0 list, not 1.x
+        assert "2.0.0" in w.lbl_ver.text() and "1.10.4" not in w.lbl_ver.text()
+        assert started  # ALT8 из _gui есть и у 2.0.0, запуск выбранной стратегии вызван
+    finally:
+        _close(app, w)
+
+
+def test_gui_no_autostart_env_does_not_create_task(tmp_path, monkeypatch):
+    """ZAPRET_NO_AUTOSTART: early return до обновления задачи автозапуска, а не после."""
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False, autostart=True)
+    try:
+        calls = []
+        monkeypatch.setattr(w, "set_autostart", lambda on: calls.append(on) or True)
+        w.startup(autostart=False)
+        assert calls == []
+        assert "ZAPRET_NO_AUTOSTART" in w.logbox.toPlainText()
+    finally:
+        _close(app, w)
+
+
+def test_gui_check_access_waits_while_busy(tmp_path, monkeypatch):
+    """Проверка из трея во время подбора не должна запускаться: обход на это время выключен."""
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        started = []
+        monkeypatch.setattr(w, "_run", lambda fn, done, line=None: started.append(fn))
+        w.busy = True
+        w.check_access(notify=True)
+        assert started == [] and not getattr(w, "_check_running", False)
+    finally:
+        _close(app, w)
+
+
+def test_gui_auto_choice_is_per_engine(tmp_path, monkeypatch):
+    from app import engine, engine2
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False,
+                  engine_choice_made=True, engine_default_1=True,
+                  strategy_zapret1={"base": "ALT8", "picks": {}},
+                  strategy_flowseal2={"base": "EXP", "picks": {}},
+                  auto_choice_zapret1={"base": "ALT8", "picks": {}},
+                  auto_choice_flowseal2={"base": "EXP", "picks": {}})
+    try:
+        started = []
+        monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)  # no real winws in tests
+        assert w.combo.currentIndex() == 0  # ALT8 — «Авто» 1.x
+        w.switch_engine(engine.FLOWSEAL2)
+        assert w.settings["strategy"] == {"base": "EXP", "picks": {}}
+        assert w.combo.currentIndex() == 0  # «Авто» 2.0.0 = EXP, а не ALT8 от 1.x
+        w.on_combo(0)
+        assert w.settings["strategy"] == {"base": "EXP", "picks": {}}
+        w.switch_engine(engine.ZAPRET1)
+        w.on_combo(0)
+        assert w.settings["strategy"] == {"base": "ALT8", "picks": {}}  # 1.x вернул своё «Авто»
+    finally:
+        _close(app, w)
+
+
+def test_gui_switch_engine_rechecks_after_modal_dialog(tmp_path, monkeypatch):
+    """Пока открыт вопрос о переключении, таймер мог начать подбор: после ответа движок не меняем."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from app import engine, engine2
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False, engine="zapret1")
+    try:
+        state = {"on": True}
+        monkeypatch.setattr(type(w.runner), "running", property(lambda self: state["on"]))
+        monkeypatch.setattr(w.runner, "stop", lambda: state.update(on=False))
+        def answer(*a, **k):
+            w.busy = True  # подбор стартовал, пока было открыто модальное окно
+            return QMessageBox.StandardButton.Yes
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(answer))
+        w.switch_engine(engine.FLOWSEAL2)
+        assert w.engine == engine.ZAPRET1 and settings.load_settings()["engine"] == engine.ZAPRET1
+        assert state["on"] is True  # старый обход не остановлен
+        assert w.engine_combo.currentData() == engine.ZAPRET1
+    finally:
+        w.busy = False
+        _close(app, w)
+
+
+def test_gui_quiet_updates_rechecked_after_network_check(tmp_path, monkeypatch):
+    """Звонок начался, пока шёл запрос к GitHub: установка откладывается до повторной проверки «в тишине»."""
+    from app import quiet
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=True)
+    try:
+        w.save(quiet_updates=True)
+        monkeypatch.setattr(quiet, "busy_reason", lambda game=False: "идёт звонок (discord)")
+        runs = []
+        monkeypatch.setattr(w, "_run", lambda fn, done, line=None: runs.append(fn))
+        w.on_app_checked("v99.0.0", True)
+        assert runs == [] and w._deferred_since
+        monkeypatch.setattr(quiet, "busy_reason", lambda game=False: None)
+        w._deferred_since = 0
+        w.on_app_checked("v99.0.0", True)
+        assert len(runs) == 1
+    finally:
+        _close(app, w)
+
+
+def test_gui_manual_mix_is_unavailable_for_flowseal2(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from app import engine, engine2
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        started = []
+        monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)  # no real winws in tests
+        w.switch_engine(engine.FLOWSEAL2)
+        mix_tab = w.tabs.indexOf(w.page_mix)
+        assert not w.btn_mix.isEnabled()  # недоступна, а не молча игнорирует нажатие
+        assert "1.10.4" in w.btn_mix.text() and "2.0.0" in w.btn_mix.toolTip()
+        assert w.tabs.rail.buttons[mix_tab].isHidden()
+        shown = []
+        monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: shown.append(a)))
+        w.show()
+        app.processEvents()
+        w.open_mix_page()  # и прямой вызов не открывает страницу 1.x под 2.0.0, а объясняет
+        assert w.tabs.currentWidget() is not w.page_mix
+        assert shown and "2.0.0" in shown[-1][2]
+        assert "Ручной микс доступен только" in w.logbox.toPlainText()
+        w.switch_engine(engine.ZAPRET1)
+        assert "Собрать микс вручную" in w.btn_mix.text() and not w.tabs.rail.buttons[mix_tab].isHidden()
+    finally:
+        _close(app, w)
+
+
+def test_gui_autostart_refuses_highest_task_from_user_writable_folder(tmp_path, monkeypatch):
+    """Портативная копия из пользовательской папки не должна давать Highest-задачу на подменяемый exe."""
+    from app.gui import window_actions
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        monkeypatch.setattr(window_actions.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(window_actions.sys, "executable", r"C:\Users\Public\ZapretAuto\ZapretAuto.exe")
+        monkeypatch.setattr(paths, "PORTABLE", False)
+        monkeypatch.setattr(window_actions.subprocess, "run", lambda *a, **k: pytest.fail("must not create a task"))
+        w.cb["autostart"].setChecked(True)
+        assert settings.load_settings().get("autostart") is False
+        assert not w.cb["autostart"].isChecked()
+        assert "Program Files" in (w._autostart_error or "")
+    finally:
+        _close(app, w)
+
+
+def test_gui_autostart_uses_full_paths_and_clean_psmodulepath(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from app import diag
+    from app.gui import window_actions
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        monkeypatch.setattr(window_actions.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(window_actions.sys, "executable", r"C:\Program Files\ZapretAuto\ZapretAuto.exe")
+        monkeypatch.setattr(paths, "PORTABLE", False)
+        calls = []
+        def run(cmd, **kw):
+            calls.append((cmd, kw))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        monkeypatch.setattr(window_actions.subprocess, "run", run)
+        assert w.set_autostart(True) is True
+        cmd, kw = calls[-1]
+        assert cmd[0] == diag.system_exe("powershell.exe") and "Register-ScheduledTask" in cmd[-1]
+        modules = kw["env"]["PSModulePath"]
+        assert "System32\\WindowsPowerShell\\v1.0\\Modules" in modules
+        assert os.environ.get("USERPROFILE", "\0") not in modules
+        assert kw.get("shell") in (None, False)
+        assert w.set_autostart(False) is True
+        assert calls[-1][0][0] == diag.system_exe("schtasks.exe")
+    finally:
+        _close(app, w)
+
+
+def test_gui_open_lists_creates_folder(tmp_path, monkeypatch):
+    import os
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        opened = []
+        monkeypatch.setattr(os, "startfile", lambda p: opened.append(p))
+        missing = tmp_path / "missing-lists"
+        monkeypatch.setattr(paths, "LISTS", missing)
+        w.open_lists()
+        assert missing.is_dir() and opened == [str(missing)]
+    finally:
+        _close(app, w)
+
+
+def test_gui_report_menu_is_deleted_after_exec(tmp_path, monkeypatch):
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False)
+    try:
+        class _Menu:
+            def __init__(self):
+                self.deleted = False
+            def exec(self, *a):
+                return None
+            def deleteLater(self):
+                self.deleted = True
+        menu = _Menu()
+        monkeypatch.setattr(w, "_report_actions", lambda: menu)
+        w.report_menu()
+        assert menu.deleted
+    finally:
+        _close(app, w)
+
+
+def test_gui_health_fail_count_resets_on_stop_and_engine_switch(tmp_path, monkeypatch):
+    """Два прошлых сбоя не должны ускорять автопочинку после ручной остановки или смены движка."""
+    from app import engine, engine2
+    monkeypatch.setattr(engine2, "installed", lambda: True)
+    app, w = _gui(tmp_path, monkeypatch, game_watch=False, auto_update=False,
+                  engine="zapret1", engine_choice_made=True, engine_default_1=True)
+    try:
+        monkeypatch.setattr(w, "start_runner", lambda: True)
+        state = {"on": True}
+        monkeypatch.setattr(type(w.runner), "running", property(lambda self: state["on"]))
+        monkeypatch.setattr(w.runner, "stop", lambda: state.update(on=False))
+        w._health_fails = 2
+        w.toggle()
+        assert w._health_fails == 0
+        w._health_fails = 2
+        w.switch_engine(engine.FLOWSEAL2)
+        assert w._health_fails == 0
+    finally:
+        _close(app, w)

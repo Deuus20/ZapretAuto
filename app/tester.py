@@ -133,11 +133,16 @@ def load_targets(engine: str = "zapret1") -> list[Target]:
             text = FALLBACK_TARGETS
     else:
         text = FALLBACK_TARGETS
-    out = []
-    for line in text.splitlines():
-        m = re.match(r'\s*(\w+)\s*=\s*"(https?://[^"]+)"', line)
-        if m:
-            out.append(Target(*m.groups()))
+    def _parse(body: str) -> list[Target]:
+        out = []
+        for line in body.splitlines():
+            m = re.match(r'\s*(\w+)\s*=\s*"(https?://[^"]+)"', line)
+            if m:
+                out.append(Target(*m.groups()))
+        return out
+    # Пустой или битый targets.txt (обновление Flowseal поменяло формат) не должен оставлять подбор
+    # без Discord/YouTube: берём встроенный список, а не только побочные проверки ниже.
+    out = _parse(text) or _parse(FALLBACK_TARGETS)
     # collateral checks: hosts in ipset ranges (Fastly) that work without bypass. A strategy that breaks them
     # (e.g. game launchers on Fastly/Cloudflare) loses points instead of silently winning the ipset group.
     out += [Target("FastlyPyPI", "https://pypi.org"), Target("FastlyPython", "https://www.python.org"),
@@ -224,12 +229,15 @@ def target_group(t: Target) -> str:
         return "tcp:80,443:list-general"
     # the --hostlist-auto profile is the last one (strategies.argv): a host in ipset-all is handled by the ipset
     # profile first, any other one by the auto profile, which copies the general profile's options
-    if _in_ipset_all(t.host) or not load_settings().get("auto_hostlist", True):  # unresolved: as before
+    # Telegram-адреса идут не через list-general, а через ipset-профили: туда же добавлен ipset-telegram.
+    if (_in_ipset_all(t.host)
+            or (t.key.startswith("Telegram") and _in_ipset_all(t.host, "ipset-telegram.txt"))
+            or not load_settings().get("auto_hostlist", True)):  # unresolved: as before
         return "tcp:80,443,8443:ipset-all"
     return "tcp:80,443:list-general"
 _ipset_cache: tuple[tuple[str, int], list[int], list[int]] = (("", 0), [], [])  # (path, mtime), диапазоны, концы
-def _in_ipset_all(host: str) -> bool | None:
-    """Whether host's IPv4 falls in ipset-all.txt; None if it can't be resolved.
+def _in_ipset_all(host: str, name: str = "ipset-all.txt") -> bool | None:
+    """Whether host's IPv4 falls in ipset-all.txt (or another ipset); None if it can't be resolved.
 
     Интервалы слиты и отсортированы: в ipset-all 26 тыс. строк, и линейный перебор на каждый адрес занимал
     больше времени, чем сам подбор."""
@@ -237,7 +245,7 @@ def _in_ipset_all(host: str) -> bool | None:
     global _ipset_cache
     try:
         ip = int(ipaddress.IPv4Address(socket.gethostbyname(host)))
-        f = paths.LISTS / "ipset-all.txt"
+        f = paths.LISTS / name
         key = (str(f), f.stat().st_mtime_ns)
         if _ipset_cache[0] != key:
             spans = []
@@ -347,6 +355,10 @@ def score(res: dict[str, float | None]) -> tuple[int, float]:
     ok = [v for v in res.values() if v is not None]
     return len(ok), -(sum(ok) / len(ok) if ok else 99)
 def test_strategy(runner: Runner, s: strategies.StrategyLike, targets, warmup: float = WARMUP) -> dict | None:
+    """Run a candidate behind the bypass and probe the targets.
+
+    Подбор не передаёт game_tcp/game_udp и skip-адреса: это флаги игрового фильтра, они не влияют на
+    проверки целей (Discord/YouTube/Telegram). При обычном запуске окно передаёт их в Runner.start само."""
     try:
         try:
             runner.start(s, auto_hostlist=load_settings().get("auto_hostlist", True))  # test what will run
@@ -515,9 +527,16 @@ def auto_pick(log=print, stop=lambda: False, ignore_dns: bool = False,
                 auto.write_bytes(before)
 def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
     from . import engine as enginemod
-    runner, targets = Runner(engine), load_targets(engine)
     if engine == enginemod.ZAPRET1:
-        paths.sync_lists()  # 2.x списки синхронизирует сам Runner перед каждым запуском
+        paths.sync_lists()
+    else:
+        from . import engine2
+        root = engine2.root()
+        if root is not None:
+            # 2.x: группы целей считаются по спискам 2.0.0 (list-general/ipset-all/ipset-telegram), а не
+            # по старым из data/lists или 1.x. Runner синхронизирует их же перед каждым запуском.
+            paths.sync_lists(root / "lists")
+    runner, targets = Runner(engine), load_targets(engine)
     all_s: list[Any] = enginemod.strategies_for(engine)
     groups = {t.key: target_group(t) for t in targets}
     global BIND
@@ -571,28 +590,32 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
             mixed = strategies.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
         else:
             from . import strategies2
-            mixed = strategies2.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
+            try:
+                mixed = strategies2.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
+            except ValueError as e:  # разные определения blob/lua-init у выбранных профилей
+                log(f"Комбинация 2.0.0 не собрана: {e}")
     # single runs are noisy: re-test finalists several times and sum successes
     finalists = sorted(tested.values(), key=lambda s: score(results[s.name]), reverse=True)[:3] + \
         ([mixed] if mixed else [])
     cur_s = None
-    if current:  # the working strategy competes too: switching has a cost, so it must be clearly beaten
+    if current and isinstance(current, dict):  # working strategy competes too: switching costs, it must be beaten
         by = {s.name: s for s in all_s}
-        try:
-            if current["base"] not in by:
-                raise KeyError(current["base"])
+        base_cur = by.get(current.get("base"))
+        if base_cur is not None:  # otherwise the strategy vanished after a zapret update
+            raw_picks = current.get("picks")
+            # исчезнувший после обновления профиль просто не берём: текущая стратегия всё равно должна
+            # участвовать в финале, иначе подбор меняет её без сравнения
+            cur_picks = {g: by[x] for g, x in raw_picks.items() if x in by} if isinstance(raw_picks, dict) else {}
             if engine == enginemod.ZAPRET1:
-                cur_s = (strategies.mix("current", {g: by[x] for g, x in current["picks"].items()}, by[current["base"]])
-                         if current.get("picks") else strategies.mix("current", {}, by[current["base"]]))
+                cur_s = strategies.mix("current", cur_picks, base_cur)
             else:
                 from . import strategies2
-                cur_s = (strategies2.mix("current", {g: by[x] for g, x in current["picks"].items() if x in by},
-                                         by[current["base"]])
-                         if current.get("picks") else strategies2.mix("current", {}, by[current["base"]]))
+                try:
+                    cur_s = strategies2.mix("current", cur_picks, base_cur)
+                except ValueError as e:
+                    log(f"Текущая комбинация 2.0.0 не собрана: {e}")
             if cur_s:
                 finalists.append(cur_s)
-        except KeyError:  # strategy vanished after a zapret update
-            cur_s = None
     totals = {}
     log("Финальная проверка лучших вариантов…")
     for s in finalists:
@@ -607,6 +630,11 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
     if cur_s and win != "current" and totals[win][0] - totals["current"][0] <= KEEP_MARGIN:
         log(f"Новые варианты не лучше текущей стратегии заметно (не больше чем на {KEEP_MARGIN}), оставляю текущую.")
         win = "current"
+    if totals[win][0] <= 0:
+        # Все финальные прогоны провалились (сеть пропала, WinDivert не дал запуститься): не записываем
+        # победителя с нулём успехов и не подменяем им рабочую стратегию.
+        log("Ни один финальный вариант не прошёл проверки (0 успехов), выбор не изменён.")
+        return {}
     if win == "current" and current:
         choice: dict = current
     else:
@@ -645,7 +673,10 @@ def chosen_strategy(engine: str | None = None) -> strategies.StrategyLike | None
         by = {s.name: s for s in strategies2.load_all()}
         base = by.get(c["base"])
         if base and c.get("picks"):
-            return strategies2.mix("mix", {g: by[n] for g, n in c["picks"].items() if n in by}, base)
+            try:
+                return strategies2.mix("mix", {g: by[n] for g, n in c["picks"].items() if n in by}, base)
+            except ValueError:  # сохранённая комбинация несовместима: работает основа, а не падаем при старте
+                return base
         return base
     by = {s.name: s for s in strategies.load_all()}
     base = by.get(c["base"])

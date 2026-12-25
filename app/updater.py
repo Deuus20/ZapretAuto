@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import requests
 
 from . import paths, signing
+from .diag import ps_env, system_exe
 from .netcache import get_json
 
 APP_REPO = "Deuus20/ZapretAuto"  # our releases with ZapretAuto-Setup.exe
@@ -149,7 +150,8 @@ def app_update(log=print) -> bool:
         if root is None:
             raise RuntimeError("в архиве нет ZapretAuto.exe")
         log("архив проверен, обновляю портативную копию…")
-        subprocess.Popen(portable_swap_command(root, paths.ROOT, d), creationflags=0x08000000 | 0x00000008)
+        subprocess.Popen(portable_swap_command(root, paths.ROOT, d), creationflags=0x08000000 | 0x00000008,
+                         env=ps_env())  # system PSModulePath only: a planted module must not run elevated
         return True
     log("установщик проверен, запускаю обновление…")
     subprocess.Popen([str(f), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"],
@@ -169,27 +171,29 @@ def portable_swap_command(new: Path, root: Path, tmp: Path) -> list[str]:
     marker = old / ".zapretauto-backup"
     done = root / "update.done"
     err = root / "update.error.txt"
+    robocopy = "& " + q(system_exe("robocopy.exe"))  # not a PATH lookup inside the elevated PowerShell
     script = (f"Wait-Process -Id {os.getpid()} -Timeout 60 -ErrorAction SilentlyContinue; "
               f"if (Test-Path {q(old)}) {{ "
               f"if (-not (Test-Path {q(marker)})) {{ Set-Content -Path {q(err)} -Value 'backup folder is not ours'; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; exit 1 }}; "
               f"Remove-Item -Recurse -Force {q(old)} }}; "
               f"New-Item -ItemType Directory -Force {q(old)} | Out-Null; "
-              f"robocopy {q(root)} {q(old)} /E /IS /IT /XD data vendor /XF update.done update.error.txt "
+              f"{robocopy} {q(root)} {q(old)} /E /IS /IT /XD data vendor /XF update.done update.error.txt "
               f"/R:3 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"if ($LASTEXITCODE -ge 8) {{ Remove-Item -Recurse -Force {q(old)} -ErrorAction SilentlyContinue; "
               f"Set-Content -Path {q(err)} -Value 'backup failed'; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; exit 1 }}; "
               f"New-Item -ItemType File -Force {q(marker)} | Out-Null; "
               f"Remove-Item -Force {q(done)} -ErrorAction SilentlyContinue; "
-              f"robocopy {q(new)} {q(root)} /E /IS /IT /XD data vendor /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
+              f"{robocopy} {q(new)} {q(root)} /E /IS /IT /XD data vendor /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"if ($LASTEXITCODE -ge 8) {{ "
-              f"robocopy {q(old)} {q(root)} /E /IS /IT /XD data vendor /R:3 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
+              f"{robocopy} {q(old)} {q(root)} /E /IS /IT /XD data vendor /R:3 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"Set-Content -Path {q(err)} -Value 'copy failed, rolled back' }} "
               f"else {{ New-Item -ItemType File -Force {q(done)} | Out-Null }}; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; "
               f"Remove-Item -Recurse -Force {q(tmp)} -ErrorAction SilentlyContinue")
-    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script]
+    return [system_exe("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+            "-Command", script]
 def recover_portable(root: Path | None = None) -> bool:
     """Незавершённое портативное обновление: вернуть старые файлы из `<root>.update-old`.
 
