@@ -34,7 +34,6 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         self._workers: list = []  # keep workers referenced until finished
         self._expect_running = False
         self._hint_shown = False
-        self._auto_check = False
         # диагностика: прогон проверок и исправления идут по одному, чтобы кнопки не запускали их дважды
         self._diag_running = False
         self._fix_busy = False
@@ -46,11 +45,9 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         self._fix_buttons = {}
         self._fix_cells = {}
         self._dns_busy = False
-        self._engine_busy = False
         self.bridge = Bridge()
         self.bridge.log.connect(self.log)
         self.bridge.games_changed.connect(self.on_games_changed)
-        self.bridge.update_checked.connect(self.on_update_checked)
         self.bridge.app_checked.connect(self.on_app_checked)
         self._build()
         self._tray()
@@ -81,7 +78,8 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
          "Каждые 10 минут и при смене сети проверять Discord и YouTube. Если не открываются дважды подряд, "
          "подобрать стратегию заново (не посреди игры).", True, "main"),
         ("auto_update", "Обновляться автоматически",
-         "Ставить новые версии zapret и ZapretAuto при запуске и раз в 6 часов, но не во время игры.", True, "main"),
+         "Ставить новые версии ZapretAuto при запуске и раз в 6 часов, но не во время игры. "
+         "Flowseal/zapret не обновляется: движок зафиксирован в сборке.", True, "main"),
         ("quiet_updates", "Обновляться только в тишине",
          "Не ставить обновления, пока идёт звонок (Discord, Telegram, Zoom…) или открыто полноэкранное приложение "
          ", игра, фильм, презентация. Обновление перезапускает обход, и связь рвётся на минуту. "
@@ -234,7 +232,6 @@ class MainWindow(PagesMixin, ActionsMixin, GamesMixin, UpdatesMixin, QWidget):
         self._next_update_check = time.time() + UPDATE_EVERY
         if self.settings.get("auto_update", True) and updater:
             if not self._update_deferred(time.time()):  # deferred: the timer retries in 10 min
-                self._auto_check = True
                 self.check_update()
         if tester.chosen_strategy():
             self.start_runner()

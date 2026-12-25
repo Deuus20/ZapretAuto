@@ -126,7 +126,6 @@ class PagesMixin(WindowBase):
         self.lbl_ver.setText(f"ZapretAuto {__version__} · zapret {ver}")
         if not updater:
             self.btn_check.setEnabled(False)
-            self.btn_update.setEnabled(False)
         if not gamewatch:
             self.cb["game_watch"].setEnabled(False)
         self.fill_games()  # home games card text, also when watching is off
@@ -380,7 +379,7 @@ class PagesMixin(WindowBase):
         erow.setSpacing(8)
         self.btn_engine = q(QPushButton("Переключить"), objectName="primary")
         self.btn_engine.clicked.connect(self._engine_action)
-        self.btn_engine.setToolTip("Переключить движок. 2.0.0 сначала скачается в data/engines/flowseal2")
+        self.btn_engine.setToolTip("Переключить движок. Flowseal 2.0.0 уже в комплекте; обновлений zapret нет")
         erow.addWidget(self.btn_engine)
         erow.addStretch()
         el.addLayout(erow)
@@ -404,7 +403,7 @@ class PagesMixin(WindowBase):
         prow.setSpacing(8)
         self.btn_preset_add = q(QPushButton("Добавить пресет…"), objectName="tonal")
         self.btn_preset_add.setToolTip("Свой general*.bat из Flowseal: файл проверится, скопируется в data/presets "
-                                       "и появится в списке стратегий как «свой: …». Обновление zapret его не тронет.")
+                                       "и появится в списке стратегий как «свой: …». Обновление программы его не тронет.")
         self.btn_preset_add.clicked.connect(self.add_preset)
         self.btn_presets_open = q(QPushButton("Открыть папку пресетов"), objectName="text")
         self.btn_presets_open.setToolTip("Папка data/presets: можно положить .bat туда вручную")
@@ -475,13 +474,9 @@ class PagesMixin(WindowBase):
         r = QHBoxLayout()
         r.setSpacing(8)
         self.btn_check = q(QPushButton("Проверить обновления"), objectName="tonal")
-        self.btn_check.setToolTip("Проверить, есть ли новые версии zapret и ZapretAuto")
+        self.btn_check.setToolTip("Проверить, есть ли новая версия ZapretAuto")
         self.btn_check.clicked.connect(lambda: self.check_update(manual=True))
-        self.btn_update = QPushButton("Обновить zapret")
-        self.btn_update.setToolTip("Скачать и установить новую версию zapret")
-        self.btn_update.clicked.connect(lambda: self.do_update(False))
         r.addWidget(self.btn_check)
-        r.addWidget(self.btn_update)
         r.addStretch()
         ul.addLayout(r)
         bl.addWidget(upd)

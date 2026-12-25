@@ -248,7 +248,7 @@ def _sources() -> list[tuple[Path, bool]]:
     return vendor + presets
 def _stamp() -> tuple:
     """Версия содержимого: имена, mtime и размер general*.bat у Flowseal и *.bat в data/presets. Дешевле разбора
-    и меняется после обновления zapret или добавления своего пресета.
+    и меняется после добавления своего пресета или правки стратегий.
 
     Размер нужен потому, что два обновления в одну системную «тик-секунду» могут дать одинаковый mtime.
     stat в try: пресет могли удалить в проводнике между glob и stat, и это не должно ронять окно."""
@@ -264,7 +264,7 @@ def load_all(log=None) -> list[Strategy]:
     """All parseable strategies; a broken .bat (upstream format change or a hand-made preset) is skipped, not fatal.
 
     Разбор 22 файлов стоит ~37 мс, а вызывается и при старте обхода, и при заполнении списка в окне: держим
-    результат до изменения general*.bat или data/presets (после updater.update() mtime меняется и кэш сам устаревает)."""
+    результат до изменения general*.bat или data/presets (кэш сам устаревает по mtime)."""
     global _CACHE
     stamp = _stamp()
     if _CACHE and _CACHE[0] == stamp:

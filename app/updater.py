@@ -1,4 +1,4 @@
-"""Update vendor/zapret from GitHub releases. Never touches paths.DATA."""
+"""Self-update of ZapretAuto only. Flowseal/zapret is fixed in the build and is never updated by the app."""
 import os
 import re
 import shutil
@@ -11,10 +11,9 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import paths, signing, vendorcheck
+from . import paths, signing
 from .netcache import get_json
 
-REPO = "Flowseal/zapret-discord-youtube"
 APP_REPO = "Deuus20/ZapretAuto"  # our releases with ZapretAuto-Setup.exe
 def app_raw_urls(name: str) -> list[str]:
     """Where a file from our repo's main branch can be read."""
@@ -34,26 +33,6 @@ def _stage(prefix: str) -> Path:
     base = paths.DATA / "tmp"
     base.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
-def _sha256(f: Path) -> str:
-    return signing.file_sha256(f)
-def latest_release() -> tuple[str, str, str | None]:
-    """(tag, zip url, sha256 from GitHub's asset digest or None)."""
-    j = get_json(f"https://api.github.com/repos/{REPO}/releases/latest")
-    return _release_asset(j)
-
-
-def release_by_tag(tag: str) -> tuple[str, str, str | None]:
-    """Конкретный релиз Flowseal (нужен, чтобы переустановить 1.10.4, когда latest уже 2.x)."""
-    j = get_json(f"https://api.github.com/repos/{REPO}/releases/tags/{tag.lstrip('vV')}")
-    return _release_asset(j)
-
-
-def _release_asset(j: dict) -> tuple[str, str, str | None]:
-    for a in j.get("assets", []):
-        if a.get("name", "").lower().endswith(".zip"):
-            dig = a.get("digest") or ""
-            return j["tag_name"], a["browser_download_url"], dig[7:].lower() if dig.startswith("sha256:") else None
-    raise RuntimeError("no .zip asset in release")
 def _key(v: str):
     v = v.strip().lstrip("vV")
     m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", v)
@@ -68,15 +47,6 @@ def is_newer(a: str, b: str) -> bool:
     return _key(a) > _key(b)
 
 
-def major(tag: str) -> int:
-    """Первая цифра версии: 1.x это winws.exe, 2.x это winws2.exe и другой движок."""
-    m = re.match(r"^v?(\d+)", (tag or "").strip())
-    return int(m.group(1)) if m else 0
-def _find_root(base: Path) -> Path | None:
-    for exe in base.rglob("winws.exe"):
-        if exe.parent.name.lower() == "bin":
-            return exe.parent.parent
-    return None
 MAX_DOWNLOAD = 200 * 1024 * 1024
 TAG_RE = re.compile(r"^v?\d+(\.\d+)*[a-z]?$", re.I)
 ALLOWED_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
@@ -115,77 +85,6 @@ def _safe_extract(z: zipfile.ZipFile, dest: Path) -> None:
         if root not in target.parents and target != root:
             raise RuntimeError(f"unsafe path in archive: {m.filename}")
     z.extractall(dest)
-def recover_vendor(vendor: Path = paths.VENDOR) -> None:
-    """Undo an update interrupted between renaming the old vendor dir and moving the new one in."""
-    old = vendor.with_name(vendor.name + ".old")
-    if old.exists() and not (vendor / "bin" / "winws.exe").exists():
-        if vendor.exists():
-            shutil.rmtree(vendor, ignore_errors=True)
-        old.rename(vendor)
-def update(log=print, before_replace=None, vendor: Path = paths.VENDOR, force=False, allow_unsigned=False) -> bool:
-    tag, url, digest = latest_release()
-    if not TAG_RE.match(tag):
-        raise RuntimeError(f"bad release tag: {tag!r}")
-    cur = current_version(vendor)
-    if major(tag) >= 2:  # winws2, Lua and another strategy format: it is a separate engine, not an update
-        if force and major(cur) != 2:  # reinstall the installed 1.x (or 1.10.4 if vendor is missing)
-            tag, url, digest = release_by_tag(cur if major(cur) == 1 else "1.10.4")
-        else:
-            raise RuntimeError(f"Flowseal {tag} это другой движок (winws2). Включите его в «Настройках» → "
-                               "«Движок», старый движок остаётся на 1.10.4")
-    if not force and not is_newer(tag, cur):
-        log(f"zapret актуален ({cur})")
-        return False
-    log(f"обновляю zapret {cur} → {tag}")
-    vendor = Path(vendor)
-    td = _stage("zapret_")
-    try:
-        zpath = td / "release.zip"
-        log("скачиваю…")
-        _download(url, zpath, log)
-        # winws.exe и драйвер запускаются от администратора: непроверяемый архив не ставим.
-        # force снимает только проверку версии (переустановка того же выпуска), но не требование хэша.
-        if not digest and not allow_unsigned:
-            raise RuntimeError("в релизе zapret нет контрольной суммы (GitHub asset digest), файл не проверить, "
-                               "обновление отменено")
-        if digest and _sha256(zpath) != digest:
-            raise RuntimeError("контрольная сумма архива zapret не совпала")
-        ex = td / "x"
-        with zipfile.ZipFile(zpath) as z:
-            _safe_extract(z, ex)
-        root = _find_root(ex)
-        if root is None:
-            raise RuntimeError("bin/winws.exe not found in archive")
-        if not list(root.glob("general*.bat")) or not (root / "lists").is_dir():
-            raise RuntimeError("no general*.bat or lists/ in archive")
-        if before_replace:
-            before_replace()
-        old = vendor.with_name(vendor.name + ".old")
-        if old.exists():
-            shutil.rmtree(old)
-        had_old = vendor.exists()
-        if had_old:
-            vendor.rename(old)
-        try:
-            vendor.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(root), str(vendor))
-            (vendor / "VERSION").write_text(tag, encoding="utf-8")
-        except BaseException:
-            if vendor.exists():
-                shutil.rmtree(vendor, ignore_errors=True)
-            if had_old:
-                old.rename(vendor)
-            raise
-        if had_old:
-            shutil.rmtree(old, ignore_errors=True)
-        try:
-            vendorcheck.write_manifest(vendor)  # новый vendor, новый манифест целостности
-        except OSError as e:  # устаревший манифест даст ложное «файлы обхода изменены», скажем об этом
-            log(f"не удалось записать манифест целостности: {e}")
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
-    log(f"zapret обновлён до {tag}")
-    return True
 class AppRelease(NamedTuple):
     """Что публикует наш релиз: файл для скачивания и подписанный манифест, где записан его хэш. У старых
     релизов (до 2.2) манифеста нет, такой релиз виден в проверке, но обновиться на него нельзя."""
@@ -330,13 +229,5 @@ def app_check_async(callback) -> None:
             callback(None, False)
         except Exception:
             APP_CHECK_ERROR = "нет связи с GitHub"
-            callback(None, False)
-    threading.Thread(target=work, daemon=True).start()
-def check_async(callback) -> None:
-    def work():
-        try:
-            tag, *_ = latest_release()
-            callback(tag, is_newer(tag, current_version()))
-        except Exception:
             callback(None, False)
     threading.Thread(target=work, daemon=True).start()

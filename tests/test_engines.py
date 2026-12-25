@@ -1,10 +1,8 @@
-"""Выбор движка: 1.10.4 остаётся, 2.0.0 ставится рядом; разбор, argv, логи, миграция настроек."""
+"""Выбор движка: 1.10.4 по умолчанию, 2.0.0 включается кнопкой; разбор, argv, логи, миграция настроек."""
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
-from app import engine, engine2, paths, runner, settings, strategies2, updater
+from app import engine, engine2, paths, runner, settings, strategies2
 from app.strategies import Profile
 
 
@@ -81,17 +79,28 @@ def test_settings_migration_moves_strategy_and_drops_zapret2(tmp_path, monkeypat
     settings.save_settings(strategy={"base": "ALT8", "picks": {}}, zapret2=True, zapret2_auto=True)
     settings.migrate()
     got = settings.load_settings()
-    assert got["engine"] == "flowseal2"
+    assert got["engine"] == "zapret1"
     assert got["engine_choice_made"] is True
     assert got["strategy_zapret1"] == {"base": "ALT8", "picks": {}}
-    assert got["strategy"] == {}
+    assert got["strategy"] == {"base": "ALT8", "picks": {}}
     assert "zapret2" not in got and "zapret2_auto" not in got
 
 
-def test_updater_refuses_flowseal_2(tmp_path, monkeypatch):
-    monkeypatch.setattr(updater, "latest_release", lambda: ("2.0.0", "https://github.com/x/y.zip", "0" * 64))
-    with pytest.raises(RuntimeError, match="другой движок"):
-        updater.update(log=lambda _m: None, vendor=tmp_path)
+def test_settings_migration_returns_2x_users_to_1x_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    settings._cache = None
+    settings.save_settings(engine="flowseal2", engine_choice_made=True,
+                           strategy={"base": "EXP", "picks": {}},
+                           strategy_zapret1={"base": "ALT8", "picks": {}})
+    settings.migrate()
+    got = settings.load_settings()
+    assert got["engine"] == "zapret1" and got["engine_default_1"] is True
+    assert got["strategy"] == {"base": "ALT8", "picks": {}}
+    assert got["strategy_flowseal2"] == {"base": "EXP", "picks": {}}
+    # явный выбор 2.0.0 после миграции больше не сбрасывается
+    settings.save_settings(engine="flowseal2", strategy={"base": "EXP", "picks": {}})
+    settings.migrate()
+    assert settings.load_settings()["engine"] == "flowseal2"
 
 
 class _FakeProc:
@@ -134,13 +143,6 @@ def test_engine_registry_defaults():
     assert engine.normalize(None) == engine.ZAPRET1
     assert engine.normalize("unknown") == engine.ZAPRET1
     assert engine.STRATEGY_KEYS[engine.FLOWSEAL2] == "strategy_flowseal2"
-
-
-def test_engine2_finds_and_validates_its_root(tmp_path):
-    root = _engine_root(tmp_path)
-    (root / "general.bat").write_text("", encoding="utf-8")
-    assert engine2._find_root(tmp_path) == root
-    engine2._validate(root)
 
 
 def test_engine2_list_sync_keeps_full_ipset(tmp_path, monkeypatch):
@@ -192,9 +194,9 @@ def test_bundled_engine_is_used_when_data_empty(tmp_path, monkeypatch):
     assert engine2.root() == bundled and engine2.version() == "2.0.0"
 
 
-def test_fresh_install_defaults_to_flowseal2(tmp_path, monkeypatch):
+def test_fresh_install_defaults_to_flowseal1(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "DATA", tmp_path)
     settings._cache = None
     assert settings.first_run()
     got = settings.load_settings()
-    assert got["engine"] == "flowseal2" and got["engine_choice_made"] is True
+    assert got["engine"] == "zapret1" and got["engine_choice_made"] is True

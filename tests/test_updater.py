@@ -1,4 +1,4 @@
-"""Обновление программы и zapret, подпись манифеста."""
+"""Обновление самой программы, подпись манифеста, общая база игр."""
 import base64
 import importlib.util
 import json
@@ -361,22 +361,3 @@ def test_repo_files_and_releases_come_from_github_only(monkeypatch):
                     "https://raw.githubusercontent.com/Deuus20/ZapretAuto/main/games-db.json"]
     with pytest.raises(RuntimeError):  # any other download host is rejected
         updater._check_url("https://evil.example.com/a.zip")
-
-def test_zapret_update_rejects_wrong_digest(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "DATA", tmp_path / "data")
-    monkeypatch.setattr(updater, "latest_release", lambda: ("1.99.0", "https://github.com/x.zip", "0" * 64))
-    monkeypatch.setattr(updater, "_download", lambda url, dest, log=print: dest.write_bytes(b"zip"))
-    v = tmp_path / "vendor"
-    with pytest.raises(RuntimeError, match="контрольная сумма"):
-        updater.update(log=lambda m: None, vendor=v)
-    assert not v.exists() and list((tmp_path / "data" / "tmp").iterdir()) == []   # nothing installed, no leftovers
-
-
-def test_zapret_update_needs_digest_even_when_forced(tmp_path, monkeypatch):
-    """force, это «переустановить тот же выпуск», а не разрешение ставить непроверяемый архив."""
-    monkeypatch.setattr(paths, "DATA", tmp_path / "data")
-    monkeypatch.setattr(updater, "latest_release", lambda: ("1.99.0", "https://github.com/x.zip", None))
-    monkeypatch.setattr(updater, "_download", lambda url, dest, log=print: dest.write_bytes(b"zip"))
-    with pytest.raises(RuntimeError, match="контрольной суммы"):
-        updater.update(log=lambda m: None, vendor=tmp_path / "vendor", force=True)
-    assert not (tmp_path / "vendor").exists()

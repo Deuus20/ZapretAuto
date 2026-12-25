@@ -929,43 +929,13 @@ def test_gui_update_check_shows_result(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
     from app.gui.window import MainWindow
-    monkeypatch.setattr(updater, "check_async", lambda cb: cb("1.10.3", False))
     monkeypatch.setattr(updater, "app_check_async", lambda cb: cb(None, False))
     w = MainWindow()
     try:
         w.btn_check.click()
         app.processEvents()
         t = w.lbl_upd.text()
-        assert "1.10.3, последняя версия" in t and "не удалось проверить" in t and w.btn_check.isEnabled()
-    finally:
-        w.tray.hide()
-        w._timer.stop()
-        w.deleteLater()
-        app.processEvents()
-
-def test_gui_zapret_update_keeps_working_strategy(tmp_path, monkeypatch):
-    pytest.importorskip("PySide6")
-    import os
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    monkeypatch.setattr(paths, "DATA", tmp_path)
-    monkeypatch.setattr(paths, "LISTS", tmp_path / "lists")
-    settings._cache = None
-    settings.save_settings(strategy={"base": "ALT8", "picks": {}}, ipset_updated=time.time())
-    from PySide6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
-    from app.gui.window import MainWindow
-    w = MainWindow()
-    try:
-        picks, res = [], {"Discord": True, "YouTube": True}
-        monkeypatch.setattr(w, "start_runner", lambda: True)
-        monkeypatch.setattr(w, "autopick", lambda *a: picks.append(1))
-        monkeypatch.setattr(w, "_run", lambda fn, done, line=None: done(fn(lambda m: None)))
-        monkeypatch.setattr(tester, "quick_check", lambda light=False: dict(res))
-        w._update_done(True, True, True)
-        assert not picks and not w.busy                 # still works: no 2-4 min re-pick
-        res["YouTube"] = False
-        w._update_done(True, True, True)
-        assert picks == [1]                             # broken by the update: re-pick
+        assert "не удалось проверить" in t and w.btn_check.isEnabled()
     finally:
         w.tray.hide()
         w._timer.stop()

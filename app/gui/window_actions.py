@@ -251,21 +251,15 @@ class ActionsMixin(WindowBase):
 
     # ---------- engine selection ----------
     def on_engine_choice(self, _i: int = 0):
-        """Кнопка рядом с выбором: установить 2.0.0 или переключиться на выбранный движок."""
+        """Кнопка рядом с выбором: переключиться на выбранный движок."""
         if not hasattr(self, "engine_combo"):
             return
-        want = self.engine_combo.currentData()
-        self.btn_engine.setText("Установить 2.0.0" if want == enginemod.FLOWSEAL2 and not engine2.installed()
-                                else "Переключить")
+        self.btn_engine.setText("Переключить")
 
     def _engine_action(self):
         if not hasattr(self, "engine_combo"):
             return
-        want = self.engine_combo.currentData()
-        if want == enginemod.FLOWSEAL2 and not engine2.installed():
-            self.install_engine2()
-        else:
-            self.switch_engine(want)
+        self.switch_engine(self.engine_combo.currentData())
 
     def _sync_engine_ui(self):
         if not hasattr(self, "engine_combo"):
@@ -275,43 +269,10 @@ class ActionsMixin(WindowBase):
         self.engine_combo.setCurrentIndex(max(i, 0))
         self.engine_combo.blockSignals(False)
         if self.engine == enginemod.FLOWSEAL2 and not engine2.installed():
-            self.lbl_engine.setText("2.0.0 не установлен, нажмите «Установить 2.0.0»")
+            self.lbl_engine.setText("2.0.0 не установлен в этой сборке")
         else:
             self.lbl_engine.setText(f"Версия {enginemod.version(self.engine)}")
         self.on_engine_choice()
-
-    def install_engine2(self):
-        """Скачать Flowseal 2.0.0 в data/engines/flowseal2, не трогая vendor/zapret."""
-        if self._engine_busy:
-            return
-        self._engine_busy = True
-        self.btn_engine.setEnabled(False)
-        self.lbl_engine.setText("Скачиваю Flowseal 2.0.0…")
-        was = engine2.version()
-        def done(ok):
-            self._engine_busy = False
-            self.btn_engine.setEnabled(True)
-            self._sync_engine_ui()
-            if not ok:
-                self.lbl_engine.setText("Не удалось установить 2.0.0, подробности в журнале")
-                if self.isVisible():
-                    QMessageBox.warning(self, "Движок", "Не удалось скачать Flowseal 2.0.0. "
-                                        "Подробности в разделе «Журнал».")
-                return
-            self.settings = tester.load_settings()
-            now = engine2.version()
-            self.log(f"Flowseal {now or '2.x'} установлен рядом со старым движком")
-            if self.engine == enginemod.FLOWSEAL2:
-                if now != was:  # новая версия: обход надо перезапустить на ней
-                    if self.runner.running:
-                        self.start_runner()
-                    self.refresh()
-                return
-            if QMessageBox.question(self, "Движок", "Flowseal 2.0.0 установлен. Включить его сейчас?\n\n"
-                                   "Обход перезапустится, соединения на несколько секунд прервутся.") \
-                    == QMessageBox.StandardButton.Yes:
-                self.switch_engine(enginemod.FLOWSEAL2)
-        self._run(lambda log: engine2.install(log), done)
 
     def switch_engine(self, engine: str):
         """Переключить движок: остановить старый, сохранить его стратегию, запустить новый."""
@@ -323,7 +284,8 @@ class ActionsMixin(WindowBase):
             self._sync_engine_ui()
             return
         if engine == enginemod.FLOWSEAL2 and not engine2.installed():
-            self.install_engine2()
+            self.log("Flowseal 2.0.0 не установлен в этой сборке")
+            self._sync_engine_ui()
             return
         if self.runner.running or self._expect_running:
             if QMessageBox.question(self, "Движок", f"Переключить на {enginemod.title(engine)}?\n\n"
@@ -533,7 +495,6 @@ class ActionsMixin(WindowBase):
                 and now >= getattr(self, "_next_update_check", now + 1) and not self._game_running()
                 and not self._update_deferred(now)):
             self._next_update_check = now + UPDATE_EVERY  # the app runs for weeks: don't update only at start
-            self._auto_check = True
             self.check_update()
         if self._ticks % 5 == 0:
             self.apply_theme()  # Windows light/dark switched: follow it live

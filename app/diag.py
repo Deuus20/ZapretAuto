@@ -242,7 +242,7 @@ def run_checks(fresh: bool = False) -> list[dict]:
     if tampered:
         res.append(_item("Файлы обхода изменены", "err",
                          "не совпадают с манифестом: " + ", ".join(tampered[:5]) + ", подмену или правку файлов "
-                         "вручную видно по этой сверке; «Исправить» скачает zapret заново", "reinstall_vendor"))
+                         "вручную видно по этой сверке; переустановите ZapretAuto"))
     bad = []
     for n in CONFLICT:
         if _svc_status(n) == "Running" or n.lower() + ".exe" in procs:
@@ -677,10 +677,6 @@ def _windivert_repair() -> str:
     return repair_windivert()[1]
 
 
-def _reinstall_vendor() -> str:
-    """Скачать zapret заново: манифест целостности потом перезапишется сам."""
-    from . import updater
-    return "zapret скачан заново" if updater.update(force=True) else "обновлять нечего"
 def _dns_repair() -> str:
     """Полная починка DNS: лучший резолвер этой сети, DoH в браузерах, адреса в hosts."""
     from . import dns
@@ -689,7 +685,7 @@ def apply_fix(fix_id: str) -> str:
     forget()  # состояние изменится: следующий прогон проверок должен быть новым
     funcs = {"disable_quic": _disable_quic, "browser_doh": _browser_doh, "discord_cache": _clear_discord_cache,
              "hosts_update": _hosts_update, "hosts_remove": _hosts_remove, "remove_windivert": _remove_windivert,
-             "windivert_repair": _windivert_repair, "reinstall_vendor": _reinstall_vendor, "dns_repair": _dns_repair}
+             "windivert_repair": _windivert_repair, "dns_repair": _dns_repair}
     if fix_id in funcs:
         try:
             return funcs[fix_id]()

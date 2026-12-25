@@ -73,8 +73,7 @@ def main() -> int:
         return 0
     try:
         from app import updater
-        updater.recover_vendor()  # finish/undo an interrupted zapret update
-        updater.recover_portable()  # and a portable app update that was cut off mid-copy
+        updater.recover_portable()  # a portable app update that was cut off mid-copy
     except Exception:  # noqa: BLE001
         pass
     from app import logs, settings, vendorcheck

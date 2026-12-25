@@ -12,7 +12,6 @@ class WindowBase(QWidget):
     # состояние и виджеты окна (значения и точные типы задаёт MainWindow)
     SETTINGS: Any
     _app_updating: Any
-    _auto_check: Any
     _auto_choice: Any
     _auto_enable_game_filter: Any
     _build: Any
@@ -22,7 +21,6 @@ class WindowBase(QWidget):
     _deferred_since: Any
     _diag_rows: Any
     _diag_running: Any
-    _engine_busy: Any
     _engine_action: Any
     _fix_busy: Any
     _expect_running: Any
@@ -57,7 +55,6 @@ class WindowBase(QWidget):
     _tg_advised: Any
     _timer: Any
     _title_bar: Any
-    _upd: Any
     _update_deferred: Any
     _vpn_was: Any
     _wd_repaired_at: Any
@@ -93,7 +90,6 @@ class WindowBase(QWidget):
     btn_report: Any
     btn_site: Any
     btn_toggle: Any
-    btn_update: Any
     busy: Any
     busy_text: Any
     cancel_busy: Any
@@ -113,7 +109,6 @@ class WindowBase(QWidget):
     dns_edit: Any
     dns_mode_changed: Any
     dns_restore: Any
-    do_update: Any
     engine: Any
     engine_combo: Any
     error: Any
@@ -126,7 +121,6 @@ class WindowBase(QWidget):
     games_empty: Any
     hide: Any
     ignore_game: Any
-    install_engine2: Any
     isVisible: Any
     lbl_engine: Any
     lbl_games: Any
@@ -154,7 +148,6 @@ class WindowBase(QWidget):
     on_checks_saved: Any
     on_mix_deleted: Any
     on_mix_saved: Any
-    on_update_checked: Any
     open_mix_page: Any
     open_presets: Any
     checks_box: Any
