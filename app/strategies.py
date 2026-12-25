@@ -350,7 +350,7 @@ def save_preset(name: str, s: Strategy) -> str:
     не должен пропасть, если новый почему-то не читается."""
     clean = _BAD_NAME.sub("_", name)[:80].strip(" .") or "mix"
     paths.PRESETS.mkdir(parents=True, exist_ok=True)
-    dst = paths.PRESETS / f"{clean}.bat"
+    dst = preset_path(name)
     tmp = dst.with_name(dst.name + ".tmp")
     tmp.write_text(to_bat(s), encoding="utf-8")
     try:
@@ -362,6 +362,12 @@ def save_preset(name: str, s: Strategy) -> str:
         raise
     os.replace(tmp, dst)
     return PRESET_PREFIX + clean
+
+
+def preset_path(name: str) -> Path:
+    """Файл, в который save_preset запишет это имя (для проверки «уже есть» до записи)."""
+    clean = _BAD_NAME.sub("_", name)[:80].strip(" .") or "mix"
+    return paths.PRESETS / f"{clean}.bat"
 
 
 def user_presets() -> list[Strategy]:

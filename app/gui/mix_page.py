@@ -222,6 +222,12 @@ class MixPage(QWidget):
             return
         picks = {g: cb.currentData() for g, cb in self._rows if cb.currentData()}
         name = self.name.text().strip() or "микс"
+        if strategies.preset_path(name).exists():
+            if QMessageBox.question(
+                    self, "Пресет",
+                    f"Пресет «{name}» уже есть. Перезаписать его?") != QMessageBox.StandardButton.Yes:
+                self.status.setText("Сохранение отменено: пресет с таким именем уже есть.")
+                return
         mixed = strategies.mix(name, {g: self.by[n] for g, n in picks.items() if n in self.by}, base)
         try:
             saved = strategies.save_preset(name, mixed)

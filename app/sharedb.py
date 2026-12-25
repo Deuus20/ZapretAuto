@@ -2,6 +2,7 @@
 
 Стратегии больше не публикуются и не берутся из общей базы: чужая комбинация устаревает
 за недели и не знает, что у вас появился вариант лучше. Осталась только база игровых адресов."""
+import ipaddress
 import json
 import re
 from urllib.parse import quote
@@ -20,8 +21,15 @@ def _get_json(name: str):
 def isp() -> tuple[str, str] | None:
     """(ASN like 'AS25513', ISP name) of the current connection."""
     try:
-        org = get_retry("https://ipinfo.io/json", tries=2, timeout=8).json().get("org", "")
-    except (requests.RequestException, ValueError):
+        r = get_retry("https://ipinfo.io/json", tries=2, timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict):
+            return None
+        org = data.get("org", "")
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+    if not isinstance(org, str):
         return None
     m = re.match(r"(AS\d+)\s*(.*)", org)
     return (m.group(1), m.group(2).strip()) if m else None
@@ -29,6 +37,40 @@ def isp() -> tuple[str, str] | None:
 
 GAMES_FILE = "games-db.json"
 MAX_URL = 7500  # GitHub drops prefilled issue text beyond ~8 KB of URL
+MAX_DB_GAMES, MAX_DB_IPS, MAX_DB_WEB = 500, 256, 512
+_DB_EXE = re.compile(r"^[a-z0-9][a-z0-9 ._()+-]{0,79}\.exe$")
+
+
+def _public_ipv4(ip: str) -> bool:
+    try:
+        a = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return a.is_global and not a.is_multicast
+
+
+def clean_games_db(db) -> dict | None:
+    """Проверить схему games-db.json и оставить только безопасные записи.
+
+    В базе могут быть только {"games": {exe: [публичные IPv4]}, "web": ["a.b.c.0/24", ...]}.
+    Битые типы, чужие имена файлов, приватные адреса и огромные массивы отбрасываются: иначе один
+    испорченный JSON (или подменённый ответ) роняет загрузку игр или добавляет сети в обход.
+    Возвращает None, если это вообще не база игр (тогда вызывающий возьмёт последнюю копию)."""
+    if not isinstance(db, dict):
+        return None
+    raw_games, raw_web = db.get("games"), db.get("web")
+    if not isinstance(raw_games, dict) or not isinstance(raw_web, list):
+        return None
+    games: dict[str, list[str]] = {}
+    for exe, ips in list(raw_games.items())[:MAX_DB_GAMES]:
+        if not isinstance(exe, str) or not _DB_EXE.match(exe.lower()) or not isinstance(ips, list):
+            continue
+        good = [ip for ip in ips[:MAX_DB_IPS] if isinstance(ip, str) and _public_ipv4(ip)]
+        if good:
+            games[exe] = sorted(dict.fromkeys(good))[:MAX_DB_IPS]
+    web = [n for n in raw_web
+           if isinstance(n, str) and n.endswith(".0/24") and _public_ipv4(n[:-3])]
+    return {"games": games, "web": sorted(dict.fromkeys(web))[:MAX_DB_WEB]}
 
 
 def games_db() -> dict | None:
@@ -37,7 +79,7 @@ def games_db() -> dict | None:
         db = _get_json(GAMES_FILE)
     except (requests.RequestException, ValueError):
         return None
-    return db if isinstance(db, dict) else None
+    return clean_games_db(db)
 
 
 def games_report_url(app_version: str, games: dict[str, list[str]], web: list[str]) -> str:

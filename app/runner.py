@@ -61,6 +61,11 @@ class Runner:
     def running(self) -> bool:
         p = self.proc
         return p is not None and p.poll() is None
+    def exit_code(self) -> int | None:
+        """Код завершения текущего процесса (None, пока он жив или не запущен): нужен для разового
+        повтора запуска после 0xC0000142 в подборе."""
+        p = self.proc
+        return p.poll() if p is not None else None
     def start(self, s: StrategyLike, game_tcp: bool = False, game_udp: bool = False,
               auto_hostlist: bool = False, skip: set[str] | frozenset[str] = frozenset()) -> None:
         """skip: servers of games switched off by hand, left out of the capture like VPN servers."""
@@ -204,29 +209,36 @@ def windivert_dll(**kw):
     our process can't be unloaded safely and would block the zapret updater renaming vendor/."""
     src = paths.BIN / "WinDivert.dll"
     body = src.read_bytes()
-    digest = hashlib.sha256(body).hexdigest()
+    # Каталог назван по содержимому ОБОИХ файлов: иначе pre-created папка с настоящей DLL и чужим
+    # драйвером прошла бы проверку только DLL, а WinDivertOpen загрузил бы чужой .sys от админа.
+    drvsrc = paths.BIN / "WinDivert64.sys"
+    try:
+        drvbody = drvsrc.read_bytes()
+    except OSError:
+        drvbody = b""
+    digest = hashlib.sha256(body + b"\0" + drvbody).hexdigest()
     root = paths.DATA / "windivert"
     d = root / digest[:12]
     dll = d / "WinDivert.dll"
     with _dll_lock:
-        if dll.exists():
+        d.mkdir(parents=True, exist_ok=True)
+        for name, data in ((dll.name, body), ("WinDivert64.sys", drvbody)):
+            if not data and name == "WinDivert64.sys":
+                continue  # в урезанной сборке драйвера рядом может не быть
+            dst = d / name
             try:
-                same = hashlib.sha256(dll.read_bytes()).hexdigest() == digest
+                same = dst.is_file() and dst.read_bytes() == data
             except OSError:
                 same = False
-            if not same:  # подменённая копия в data/: в админский процесс грузим только совпадающий файл
-                dll.unlink(missing_ok=True)
-        if not dll.exists():
-            d.mkdir(parents=True, exist_ok=True)
-            drv = paths.BIN / "WinDivert64.sys"  # the DLL installs the driver from its own folder
-            if drv.exists():
-                shutil.copy2(drv, d / drv.name)
-            tmp = d / "WinDivert.dll.tmp"
-            tmp.write_bytes(body)
-            os.replace(tmp, dll)  # the DLL appears last: its presence means the copy is complete
-            for old in root.iterdir():  # copies of older releases (fails harmlessly while one is loaded)
-                if old != d:
-                    shutil.rmtree(old, ignore_errors=True)
+            if not same:  # подменённый файл в data/: переписываем из проверенного vendor
+                tmp = dst.with_name(dst.name + ".tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, dst)
+        if not drvbody:  # драйвера нет в сборке: чужой .sys в data/ не должен загружаться
+            (d / "WinDivert64.sys").unlink(missing_ok=True)
+        for old in root.iterdir():  # copies of older releases (fails harmlessly while one is loaded)
+            if old != d:
+                shutil.rmtree(old, ignore_errors=True)
     return ctypes.WinDLL(str(dll), **kw)
 def compiles(flt: str) -> bool:
     try:

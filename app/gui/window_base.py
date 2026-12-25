@@ -57,6 +57,7 @@ class WindowBase(QWidget):
     _title_bar: Any
     _update_version_label: Any
     _update_deferred: Any
+    _show_history: Any
     _vpn_was: Any
     _wd_repaired_at: Any
     _workers: Any
@@ -80,10 +81,13 @@ class WindowBase(QWidget):
     btn_diag: Any
     btn_engine: Any
     btn_fix_all: Any
+    btn_game_profile: Any
     _sync_diag_controls: Any
     _sync_engine_ui: Any
     btn_dns: Any
     btn_dns_provider: Any
+    btn_export_backup: Any
+    btn_import_backup: Any
     btn_desc_help: Any
     btn_mix: Any
     btn_preset_add: Any
@@ -114,14 +118,19 @@ class WindowBase(QWidget):
     engine_combo: Any
     error: Any
     exclude_app: Any
+    export_backup: Any
     fill_games: Any
+    fill_history: Any
     fix_all: Any
     fill_dns: Any
     fill_isp: Any
     findChildren: Any
     games_empty: Any
     hide: Any
+    hist_combo: Any
+    hist_detail: Any
     ignore_game: Any
+    import_backup: Any
     isVisible: Any
     lbl_engine: Any
     lbl_games: Any
@@ -148,6 +157,8 @@ class WindowBase(QWidget):
     on_ports: Any
     on_checks_saved: Any
     on_mix_deleted: Any
+    edit_game_profile: Any
+    save_game_profile: Any
     on_mix_saved: Any
     open_mix_page: Any
     open_presets: Any

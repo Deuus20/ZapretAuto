@@ -91,6 +91,16 @@ def test_update_ipset_accepts_ipv6_and_marks_the_file_custom(tmp_path, monkeypat
     assert "2a00:1450:4001::/48" in (tmp_path / "ipset-all.txt").read_text(encoding="utf-8")
 
 
+def test_update_ipset_refuses_oversized_response(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "LISTS", tmp_path)
+    _serve(monkeypatch, "10.1.0.0/16\n" * 4)
+    monkeypatch.setattr(lists, "MAX_IPSET_BYTES", 32)
+    logs = []
+    assert lists.update_ipset(logs.append) is False
+    assert any("лимит" in m or "больше" in m for m in logs)
+    assert not (tmp_path / "ipset-all.txt").exists()
+
+
 def test_ipv6_is_not_taken_for_a_game_server():
     assert gamewatch.public_ipv4("1.2.3.4") is True
     for ip in ("2a00:1450:4001::1", "fe80::1", "::1", "10.0.0.1", "not-an-ip"):

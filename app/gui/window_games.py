@@ -1,11 +1,23 @@
 """Страница игр: слежение, список, исключения, общая база адресов."""
+import re
 import time
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QFileDialog, QMenu, QMessageBox
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+)
 
-from app.gui.shared import gamewatch
+from app.gui.shared import gamewatch, strategies
 
 from .window_base import WindowBase
 
@@ -118,6 +130,7 @@ class GamesMixin(WindowBase):
         act.setChecked(not all(e in excl for e in exes))
         act.triggered.connect(lambda on: self._set_excluded_many(exes, on))
         menu.addSeparator()
+        menu.addAction("Профиль игры…", self.edit_game_profile)
         menu.addAction("Сбросить адреса", self.reset_game)
         menu.addAction("Не игра", self.ignore_game)
         try:
@@ -132,6 +145,86 @@ class GamesMixin(WindowBase):
             return
         for exe in exes:
             self.set_game_ignored(exe, True)
+
+    def edit_game_profile(self):
+        """Профиль одной игры: свои порты, домены серверов и обход её сайтов."""
+        exes = self._selected_exes()
+        if not exes:
+            QMessageBox.information(self, "Профиль игры", "Сначала выберите игру в списке.")
+            return
+        if not gamewatch:
+            return
+        profiles = self.settings.get("games_profiles") or {}
+        cur = profiles.get(exes[0].lower()) or {}
+        default_tcp, default_udp = strategies.game_ports()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Профиль игры")
+        form = QFormLayout(dlg)
+        tcp = QLineEdit(cur.get("ports_tcp") or "")
+        tcp.setPlaceholderText(f"по умолчанию: {default_tcp}")
+        tcp.setToolTip("Порты TCP этой игры через запятую и дефис. Пусто — общий список из настроек.")
+        udp = QLineEdit(cur.get("ports_udp") or "")
+        udp.setPlaceholderText(f"по умолчанию: {default_udp}")
+        udp.setToolTip("Порты UDP этой игры. Пусто — общий список из настроек.")
+        domains = QPlainTextEdit("\n".join(cur.get("domains") or []))
+        domains.setMaximumHeight(90)
+        domains.setPlaceholderText("свои домены серверов игры, по одному в строке")
+        web = QComboBox()
+        for label, value in (("Как в общих настройках", None), ("Обходить сайты игры", True),
+                             ("Не трогать сайты игры", False)):
+            web.addItem(label, value)
+        for i in range(web.count()):
+            if web.itemData(i) == cur.get("web_bypass"):
+                web.setCurrentIndex(i)
+                break
+        form.addRow(QLabel(f"Игра: {', '.join(exes)}"))
+        form.addRow("Порты TCP", tcp)
+        form.addRow("Порты UDP", udp)
+        form.addRow("Домены серверов", domains)
+        form.addRow("Сайты и вход", web)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = {"ports_tcp": tcp.text(), "ports_udp": udp.text(),
+                "domains": [d for d in (x.strip() for x in domains.toPlainText().splitlines()) if d],
+                "web_bypass": web.currentData()}
+        try:
+            self.save_game_profile(exes, data)
+        except ValueError as e:
+            QMessageBox.warning(self, "Профиль игры", str(e))
+
+    def save_game_profile(self, exes: list[str], data: dict):
+        """Проверить и сохранить профиль (его же использует диалог; вынесено для тестов)."""
+        tcp = str(data.get("ports_tcp") or "").replace(" ", "")
+        udp = str(data.get("ports_udp") or "").replace(" ", "")
+        if tcp and not strategies.valid_ports(tcp):
+            raise ValueError("Порты TCP записаны неверно: нужны числа 1–65535 через запятую или дефис.")
+        if udp and not strategies.valid_ports(udp):
+            raise ValueError("Порты UDP записаны неверно: нужны числа 1–65535 через запятую или дефис.")
+        domains = []
+        for d in data.get("domains") or []:
+            d = str(d).strip().lower()
+            if d and not re.fullmatch(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}", d):
+                raise ValueError(f"Домен «{d[:60]}» записан неверно.")
+            if d:
+                domains.append(d)
+        clean = gamewatch.clean_profiles({exes[0]: {"ports_tcp": tcp, "ports_udp": udp, "domains": domains,
+                                                    "web_bypass": data.get("web_bypass")}})
+        entry = clean.get(exes[0].lower())
+        profiles = dict(self.settings.get("games_profiles") or {})
+        for exe in exes:
+            if entry:
+                profiles[exe.lower()] = dict(entry)
+            else:
+                profiles.pop(exe.lower(), None)
+        self.save(games_profiles=profiles)
+        if self.watcher:
+            self.watcher.set_profiles(profiles)
+        self.log("профиль игры " + ", ".join(exes) + (" сохранён" if entry else " очищен"))
+        self.fill_games()
 
     def set_game_ignored(self, exe: str, on: bool):
         ign = set(self.settings.get("games_ignore", []))

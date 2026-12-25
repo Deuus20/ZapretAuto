@@ -53,6 +53,30 @@ def test_games_report_url_fits():
     assert len(url) <= sharedb.MAX_URL and "small.exe" in url and "%5Bgames%5D" in url
 
 
+def test_games_db_schema_is_validated():
+    """Битые типы и приватные адреса из общего JSON не должны ломать загрузку или попадать в обход."""
+    assert sharedb.clean_games_db({"games": [], "web": []}) is None
+    assert sharedb.clean_games_db({"games": {}, "web": "x"}) is None
+    got = sharedb.clean_games_db({
+        "games": {"ok.exe": ["9.9.9.9", "10.0.0.1", "bad", 5, "9.9.9.9"],
+                  "../evil.exe": ["8.8.8.8"], "bad.exe": "9.9.9.9"},
+        "web": ["4.4.4.0/24", "10.1.1.0/24", "x", 5],
+    })
+    assert got == {"games": {"ok.exe": ["9.9.9.9"]}, "web": ["4.4.4.0/24"]}
+
+
+def test_broken_shared_games_db_falls_back_to_cache(tmp_path, monkeypatch):
+    from app import sharedb
+    settings.save_settings(games={}, games_schema=2)
+    monkeypatch.setattr(sharedb, "games_db", lambda: None)
+    cache = paths.DATA / "games-db.json"
+    cache.write_text(
+        json.dumps({"games": {"ok.exe": ["9.9.9.9"]}, "web": []}), encoding="utf-8")
+    assert gamewatch.GameWatcher._load_shared_db() == (False, {"games": {"ok.exe": ["9.9.9.9"]}, "web": []})
+    cache.write_text(json.dumps({"games": [], "web": []}), encoding="utf-8")
+    assert gamewatch.GameWatcher._load_shared_db() == (False, {})
+
+
 def test_issue_report_is_redacted_and_fits(tmp_path, monkeypatch):
     from urllib.parse import unquote
 

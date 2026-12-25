@@ -30,6 +30,7 @@ from app.gui.shared import (
     TASK,
     UPDATE_EVERY,
     Worker,
+    backup,
     diag,
     dns,
     lists,
@@ -47,6 +48,8 @@ from .window_base import WindowBase
 
 if TYPE_CHECKING:
     pass
+
+ROLLBACK_MIN_DELAY = 300  # через сколько минут после удачного подбора проверяем новую стратегию
 
 class ActionsMixin(WindowBase):
     def notify(self, text: str):
@@ -224,7 +227,8 @@ class ActionsMixin(WindowBase):
         p = lists.user_list_paths()[self.list_combo.currentData()]
         try:
             self.list_edit.setPlainText(p.read_text(encoding="utf-8"))
-        except OSError:
+        except (OSError, UnicodeDecodeError):
+            self.log(f"список {p.name} не прочитан: файл занят или в другой кодировке")
             self.list_edit.setPlainText("")
         self._update_list_count()
 
@@ -245,7 +249,13 @@ class ActionsMixin(WindowBase):
                 "203.0.113.113/32" if p.name.startswith("ipset") else "domain.example.abc") + "\n"
             self.list_edit.setPlainText(text)
         from app import paths
-        paths.write_list(p, text)
+        try:
+            paths.write_list(p, text)
+        except OSError as e:
+            self.log(f"список {p.name} не сохранён: {e}")
+            QMessageBox.warning(self, "Списки", f"Не удалось сохранить {p.name}:\n{e}\n\n"
+                                "Текст остался в редакторе — исправьте причину и сохраните снова.")
+            return
         self._update_list_count()
         self.log(f"сохранён {p.name}")
 
@@ -336,7 +346,7 @@ class ActionsMixin(WindowBase):
         kw: dict = {enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice}
         if old_auto:
             kw[self._auto_key(old)] = old_auto
-        self.save(engine=engine, engine_choice_made=True, **kw)
+        self.save(engine=engine, engine_choice_made=True, rollback={}, **kw)
         self.settings = tester.load_settings()
         self.engine = engine
         self.runner = enginemod.runner(engine)
@@ -352,7 +362,7 @@ class ActionsMixin(WindowBase):
             return False
         s = tester.chosen_strategy(self.engine)
         if not s:
-            self.error = "Стратегия не выбрана, нажмите «Подобрать лучшую стратегию»."
+            self.error = "Стратегия не выбрана, нажмите «Подобрать заново»."
             self.refresh()
             return False
         try:
@@ -404,6 +414,44 @@ class ActionsMixin(WindowBase):
             return logs.make_report(Path(path), rows)
         self._run(work, done)
 
+    def export_backup(self):
+        """Сохранить settings.json и свои пресеты в zip: пригодится при переустановке/переносе."""
+        default = str(Path.home() / "Desktop" / f"ZapretAuto-backup-{time.strftime('%Y%m%d-%H%M')}.zip")
+        path, _ = QFileDialog.getSaveFileName(self, "Экспортировать настройки и пресеты", default, "Zip (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            info = backup.export_backup(path)
+        except OSError as e:
+            self.log(f"экспорт настроек: ошибка {e}")
+            QMessageBox.warning(self, "Экспорт", f"Не удалось сохранить резервную копию:\n{e}")
+            return
+        self.log(f"резервная копия сохранена: {path} (пресетов: {info['presets']})")
+        QMessageBox.information(self, "Экспорт", f"Сохранено:\n{path}\n\nПресетов: {info['presets']}.")
+
+    def import_backup(self):
+        """Восстановить настройки и пресеты из zip. Применяется после перезапуска программы."""
+        path, _ = QFileDialog.getOpenFileName(self, "Импортировать настройки и пресеты", "",
+                                              "Zip (*.zip)")
+        if not path:
+            return
+        if QMessageBox.question(self, "Импорт", "Заменить текущие настройки и пресеты настройками из архива?\n\n"
+                                "Текущие settings.json и пресеты с теми же именами сохранятся в data/import-backup.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            info = backup.import_backup(path)
+        except (OSError, ValueError) as e:
+            self.log(f"импорт настроек: ошибка {e}")
+            QMessageBox.warning(self, "Импорт", f"Архив не импортирован:\n{e}")
+            return
+        self.log(f"настройки и пресеты импортированы из {path} (пресетов: {info['presets']})")
+        QMessageBox.information(self, "Импорт", "Настройки и пресеты импортированы.\n\n"
+                                "Перезапустите ZapretAuto, чтобы они применились. "
+                                "Текущие файлы сохранены в data/import-backup.")
+
     def pause(self, minutes: int):
         """Turn the bypass off for a while (e.g. a site that dislikes it) and back on automatically."""
         if self.busy or not self.runner.running:
@@ -429,7 +477,11 @@ class ActionsMixin(WindowBase):
         """'Site does not open': test it, add to the bypass list, re-test, explain the outcome."""
         text, ok = QInputDialog.getText(self, "Сайт не открывается", "Адрес сайта (например example.com):")
         dom = re.sub(r"^(https?://)?([^/:?#]+).*$", r"\2", (text or "").strip()).lower()
-        if not ok or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", dom):
+        if not ok:
+            return
+        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", dom):
+            QMessageBox.information(self, "Проверка сайта",
+                                    "Нужен домен вроде example.com (без пути и порта).")
             return
         def work(log):
             return _with_direct_path(lambda: _site_check(dom, self.runner.running))
@@ -464,6 +516,7 @@ class ActionsMixin(WindowBase):
             self.set_chips(res)
             if all(core):
                 self._health_fails = 0
+                self._settle_rollback()
                 self._telegram_hint(res)
                 return
             self._health_fails += 1
@@ -472,6 +525,14 @@ class ActionsMixin(WindowBase):
             self._next_health = time.time() + 60  # re-check soon
             if self._health_fails >= 2 and self.settings.get("auto_repick", True):
                 self._health_fails = 0
+                if self._maybe_rollback():
+                    self._next_health = time.time() + 600
+                    return
+                wait = self._rollback_wait()
+                if wait is not None:
+                    self.log("новая стратегия ещё проверяется, откат или подбор после 5 минут")
+                    self._next_health = time.time() + wait + 1
+                    return
                 if self._game_running():
                     if not self._repick_pending:
                         self._repick_pending = True
@@ -487,6 +548,57 @@ class ActionsMixin(WindowBase):
                 self._repair = True
                 self.autopick()
         self._run(lambda log: tester.quick_check(light=True, speed=speed), done)  # no 1 MB test every 10 min
+
+    def _settle_rollback(self):
+        """Новая стратегия прошла проверку: откат больше не нужен. До 5 минут после подбора ждём
+        следующей проверки, а не считаем ранний успех окончательным."""
+        r = self.settings.get("rollback") or {}
+        if not r:
+            return
+        if (r.get("engine") != self.engine or r.get("candidate") != self.settings.get("strategy")
+                or not r.get("previous")):
+            self.save(rollback={})
+            return
+        elapsed = time.time() - r.get("at", 0)
+        if elapsed < ROLLBACK_MIN_DELAY:
+            self._next_health = time.time() + (ROLLBACK_MIN_DELAY - elapsed) + 1
+            return
+        self.log("новая стратегия прошла проверку, откат не нужен")
+        self.save(rollback={})
+
+    def _maybe_rollback(self) -> bool:
+        """Вернуть стратегию, которая работала до последнего подбора, если новая не проходит проверки.
+
+        Полный повторный подбор не нужен: прежний выбор уже проверен и сохранён в settings. Откат
+        срабатывает только через 5+ минут после подбора, если текущая стратегия всё ещё та же."""
+        r = self.settings.get("rollback") or {}
+        if not r or r.get("engine") != self.engine:
+            return False
+        if r.get("candidate") != self.settings.get("strategy") or not r.get("previous"):
+            self.save(rollback={})
+            return False
+        elapsed = time.time() - r.get("at", 0)
+        if elapsed < ROLLBACK_MIN_DELAY:
+            return False  # новая стратегия ещё проверяется
+        prev = r["previous"]
+        self.log("новая стратегия не прошла проверку, возвращаю прежнюю рабочую")
+        self.save(strategy=prev, rollback={},
+                  **{self._auto_key(): r.get("previous_auto") or {}},
+                  **{enginemod.STRATEGY_KEYS[self.engine]: prev})
+        stats.record("rollback", to=prev.get("base", "?"))
+        if self.start_runner():
+            self.notify("Новая стратегия не подошла, вернул прежнюю рабочую.")
+            return True
+        self.log("прежняя стратегия тоже не запустилась, нужен новый подбор")
+        return False
+
+    def _rollback_wait(self) -> float | None:
+        """Сколько осталось до 5 минут, если откат для текущей стратегии ещё не наступил по времени."""
+        r = self.settings.get("rollback") or {}
+        if (not r or r.get("engine") != self.engine or r.get("candidate") != self.settings.get("strategy")
+                or not r.get("previous")):
+            return None
+        return max(0.0, ROLLBACK_MIN_DELAY - (time.time() - r.get("at", 0)))
 
     def _telegram_hint(self, res: dict):
         """Telegram gets its own answer: the bypass beats DPI on its sites, but not a block by IP address."""
@@ -652,7 +764,7 @@ class ActionsMixin(WindowBase):
             self.set_chips(res)
             self.log("проверка доступа: " + txt)
             self.substatus.setText("Всё работает" if all(res.values()) else
-                                   "Если что-то ✗, нажмите «Подобрать лучшую стратегию»")
+                                   "Если что-то ✗, нажмите «Подобрать заново»")
             if notify:  # asked from the tray menu: answer there too
                 self.notify(txt)
         self._run(lambda log: tester.quick_check(), done)
@@ -847,12 +959,14 @@ class ActionsMixin(WindowBase):
             auto = self._auto_choice()
             if not auto:
                 QMessageBox.information(self, "ZapretAuto", "Стратегия ещё не подбиралась. "
-                                        "Нажмите «Подобрать лучшую стратегию».")
+                                        "Нажмите «Подобрать заново».")
                 self.refresh()
                 return
             self._store_strategy(auto, auto=True)
         else:
             self._store_strategy({"base": self.combo.itemText(i), "picks": {}})
+        if self.settings.get("rollback"):
+            self.save(rollback={})  # пользователь выбрал стратегию сам: прежняя больше не «предыдущая рабочая»
         if self.runner.running:
             self.start_runner()
         self.refresh()
@@ -961,7 +1075,12 @@ class ActionsMixin(WindowBase):
                 self.start_runner()
         else:
             self._store_strategy({})
-            self.log(f"пресет {name} удалён: выберите стратегию в списке")
+            if self.runner.running and not self.busy:
+                self._expect_running = False
+                self.runner.stop()
+                stats.record("stop")
+                self.set_chips({})
+            self.log(f"пресет {name} удалён: обход остановлен, выберите стратегию в списке")
         self.refresh()
 
     def _report_actions(self) -> QMenu:
@@ -1172,8 +1291,8 @@ class ActionsMixin(WindowBase):
             m = re.match(r"\[(\d+)/(\d+)\]", t)
             if m:
                 done, total = int(m.group(1)), int(m.group(2))
-                # remaining strategies + ~8 final re-tests, at the pace measured so far
-                left = (time.time() - t_start) / done * (total - done + 8)
+                # remaining fast strategies + до 5 финалистов по ROUNDS прогонов
+                left = (time.time() - t_start) / done * (total - done + 5 * tester.ROUNDS)
                 eta = f", осталось около {max(1, round(left / 60))} мин" if done >= 2 else ""
                 self.substatus.setText(f"Проверено стратегий: {done} из {total}{eta}")
                 self.progress.setRange(0, int(m.group(2)) + 4)
@@ -1190,6 +1309,7 @@ class ActionsMixin(WindowBase):
     def _autopick_done(self, res):
         self.busy = False
         before = (self.settings.get("strategy") or {})
+        before_auto = self.settings.get(self._auto_key()) or {}
         before_pick = self.settings.get("last_pick")
         self.settings = tester.load_settings()
         after = self.settings.get("strategy") or {}
@@ -1200,6 +1320,16 @@ class ActionsMixin(WindowBase):
             self.save(last_pick_engine=self.engine)  # кому принадлежит общий last_pick (подсказка для «Авто»)
         if res and after != before:
             stats.record("switch", to=after.get("base", "?") + (" + микс" if after.get("picks") else ""))
+        rollback = {}
+        if res and after and before and after != before:
+            # Новая стратегия уже запущена; через 5 минут проверка решит, оставлять ли её. Прежнюю
+            # рабочую помним вместе с её «Авто», чтобы вернуть без нового полного подбора.
+            rollback = {"engine": self.engine, "previous": before, "previous_auto": before_auto,
+                        "candidate": after, "at": time.time()}
+        if res:  # отмена/неудача не должна отменять откат, обещанный предыдущему подбору
+            self.save(rollback=rollback)
+            if rollback:
+                self._next_health = time.time() + ROLLBACK_MIN_DELAY
         cancelled = self._cancel
         self._cancel = self._cancellable = False
         self.btn_cancel.setEnabled(True)
@@ -1225,6 +1355,7 @@ class ActionsMixin(WindowBase):
         if res:
             self.start_runner()
             self._pick_summary()
+            self.fill_history()
             self._offer_autostart()
             self.fill_isp()
         elif cancelled:

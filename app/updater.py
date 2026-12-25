@@ -1,6 +1,8 @@
 """Self-update of ZapretAuto only. Flowseal/zapret is fixed in the build and is never updated by the app."""
+import hmac
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -132,6 +134,11 @@ def app_update(log=print) -> bool:
         raise RuntimeError("в релизе нет подписанного манифеста, обновление не проверить")
     shutil.rmtree(paths.DATA / "tmp", ignore_errors=True)  # earlier updates' files
     d = _stage("app_")
+    # Имя ассета приходит из GitHub API и становится путём до проверки подписи: путь с ..\ или
+    # посторонним именем не должен выйти из staging-каталога.
+    if (Path(rel.name).name != rel.name or not re.fullmatch(r"[A-Za-z0-9._-]+", rel.name)
+            or not rel.name.lower().endswith((".exe", ".zip"))):
+        raise RuntimeError(f"недопустимое имя файла обновления: {rel.name[:80]!r}")
     f = d / rel.name
     log(f"скачиваю ZapretAuto {rel.tag}")
     _download(rel.url, f, log)
@@ -169,6 +176,8 @@ def portable_swap_command(new: Path, root: Path, tmp: Path) -> list[str]:
         return "'" + str(p).replace("'", "''") + "'"
     old = root.with_name(root.name + ".update-old")
     marker = old / ".zapretauto-backup"
+    token_file = root / "data" / "portable-update.token"
+    token = secrets.token_hex(16)
     done = root / "update.done"
     err = root / "update.error.txt"
     robocopy = "& " + q(system_exe("robocopy.exe"))  # not a PATH lookup inside the elevated PowerShell
@@ -183,7 +192,10 @@ def portable_swap_command(new: Path, root: Path, tmp: Path) -> list[str]:
               f"if ($LASTEXITCODE -ge 8) {{ Remove-Item -Recurse -Force {q(old)} -ErrorAction SilentlyContinue; "
               f"Set-Content -Path {q(err)} -Value 'backup failed'; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; exit 1 }}; "
+              f"New-Item -ItemType Directory -Force (Split-Path {q(token_file)}) | Out-Null; "
+              f"Set-Content -Path {q(token_file)} -Value '{token}' -NoNewline; "
               f"New-Item -ItemType File -Force {q(marker)} | Out-Null; "
+              f"Set-Content -Path {q(marker)} -Value '{token}' -NoNewline; "
               f"Remove-Item -Force {q(done)} -ErrorAction SilentlyContinue; "
               f"{robocopy} {q(new)} {q(root)} /E /IS /IT /XD data vendor /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"if ($LASTEXITCODE -ge 8) {{ "
@@ -200,11 +212,22 @@ def recover_portable(root: Path | None = None) -> bool:
     Чужие папки не трогаем: откат делаем только из копии с нашей меткой `.zapretauto-backup`."""
     root = Path(root) if root else Path(paths.ROOT)
     old = root.with_name(root.name + ".update-old")
-    if not old.is_dir() or not (old / ".zapretauto-backup").exists():
+    marker = old / ".zapretauto-backup"
+    token_file = root / "data" / "portable-update.token"
+    if not old.is_dir() or not marker.is_file():
+        return False
+    # Одной метки мало: любой может создать соседнюю папку. Метка должна совпадать с токеном,
+    # который прошлый запуск записал в data (её защищает ACL); иначе откат не запускаем.
+    try:
+        mark, token = marker.read_text(encoding="utf-8").strip(), token_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not mark or not token or not hmac.compare_digest(mark, token):
         return False
     done = root / "update.done"
     if done.exists() and (root / "ZapretAuto.exe").exists():  # обновление доехало: только убрать копию
         done.unlink(missing_ok=True)
+        token_file.unlink(missing_ok=True)
         shutil.rmtree(old, ignore_errors=True)
         return False
     for p in old.rglob("*"):  # копирование оборвалось: возвращаем программу как была
@@ -214,6 +237,7 @@ def recover_portable(root: Path | None = None) -> bool:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst)
     done.unlink(missing_ok=True)
+    token_file.unlink(missing_ok=True)
     shutil.rmtree(old, ignore_errors=True)
     return True
 APP_CHECK_ERROR = ""  # why the last app check failed, in words for the Updates section

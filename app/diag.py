@@ -420,6 +420,7 @@ def _smart_app_control() -> int | None:
         return None
 FLOWSEAL_HOSTS_URL = ("https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/"
                       ".service/hosts")
+MAX_HOSTS_BYTES = 512 * 1024  # hosts Flowseal - десятки КБ; огромный ответ не должен читаться в память
 HOSTS_BEGIN = "# ZapretAuto: адреса от Flowseal (Discord, Telegram, GitHub), начало"
 HOSTS_END = "# ZapretAuto: адреса от Flowseal, конец"
 _HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
@@ -441,7 +442,21 @@ def flowseal_hosts() -> list[tuple[str, str]]:
     import ipaddress
 
     import requests
-    text = requests.get(FLOWSEAL_HOSTS_URL, timeout=15).text
+    with requests.get(FLOWSEAL_HOSTS_URL, timeout=15, stream=True) as r:
+        if getattr(r, "status_code", 200) != 200:
+            raise ValueError(f"список Flowseal не загружен: HTTP {r.status_code}")
+        declared = getattr(r, "headers", {}) or {}
+        size = declared.get("Content-Length")
+        if size and size.isdigit() and int(size) > MAX_HOSTS_BYTES:
+            raise ValueError(f"список Flowseal слишком большой ({int(size)} байт)")
+        raw = bytearray()
+        for chunk in r.iter_content(64 * 1024):
+            if not chunk:
+                continue
+            raw += chunk
+            if len(raw) > MAX_HOSTS_BYTES:
+                raise ValueError(f"список Flowseal больше лимита {MAX_HOSTS_BYTES} байт")
+    text = raw.decode("utf-8", "replace")
     out = []
     for ln in text.splitlines():
         f = ln.split("#", 1)[0].split()
@@ -517,7 +532,10 @@ def _hosts_remove() -> str:
     lines, bom = _read_hosts()
     if not any(ln.strip() == HOSTS_BEGIN for ln in lines):
         return "в hosts нет записей этой программы"  # don't touch the file for nothing
+    lost_end = not any(ln.strip() == HOSTS_END for ln in lines)
     _write_hosts(_strip_block(lines), bom)
+    if lost_end:
+        return "метка конца блока в hosts потеряна: убрал только метку, записи оставлены — проверьте hosts вручную"
     return "адреса от Flowseal убраны из hosts"
 DISCORD_BUILDS = {"discord": "Discord.exe", "discordptb": "DiscordPTB.exe", "discordcanary": "DiscordCanary.exe",
                   "discorddevelopment": "DiscordDevelopment.exe"}

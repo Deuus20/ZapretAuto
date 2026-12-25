@@ -15,6 +15,58 @@ _cache: tuple[float, dict] | None = None
 FIRST_RUN = {"game_watch": True, "game_capture": True, "game_tcp": True, "game_udp": True, "autostart": True,
              "show_advanced": True, "engine": "zapret1", "engine_choice_made": True, "engine_default_1": True,
              "mix_flowseal2": True}
+_CHOICE_KEYS = ("strategy", "strategy_zapret1", "strategy_flowseal2",
+                "auto_choice", "auto_choice_zapret1", "auto_choice_flowseal2")
+_LIST_KEYS = ("games_exclude", "games_ignore", "games_force", "games_web", "games_bad_ips")
+
+
+def _clean_choice(value):
+    """Выбор стратегии из settings.json: только объект с непустым base; picks, если есть, объект."""
+    if not isinstance(value, dict) or not isinstance(value.get("base"), str) or not value["base"]:
+        return None
+    out = dict(value)
+    if "picks" in out and not isinstance(out["picks"], dict):
+        out["picks"] = {}
+    return out
+
+
+def normalize(d: dict) -> dict:
+    """Не дать ручной правке/битому импорту settings.json уронить окно на старте.
+
+    Валидируются только формы известных ключей; неизвестные поля сохраняются."""
+    for key in _CHOICE_KEYS:
+        if key in d:
+            clean = _clean_choice(d[key])
+            if clean is None:
+                d.pop(key, None)
+            else:
+                d[key] = clean
+    for key in _LIST_KEYS:
+        if key in d:
+            if not isinstance(d[key], list):
+                d.pop(key, None)
+            else:
+                d[key] = [x for x in d[key] if isinstance(x, str)]
+    games = d.get("games")
+    if "games" in d:
+        if not isinstance(games, dict):
+            d["games"] = {}
+        else:
+            d["games"] = {k: v for k, v in games.items() if isinstance(k, str) and isinstance(v, dict)}
+    for key in ("nocapture", "games_bad_time", "rollback", "last_pick"):
+        if key in d and not isinstance(d[key], dict):
+            d.pop(key, None)
+    if isinstance(d.get("nocapture"), dict):
+        d["nocapture"] = {k: [ip for ip in v if isinstance(ip, str)]
+                          for k, v in d["nocapture"].items() if isinstance(k, str) and isinstance(v, list)}
+    if "pick_history" in d:
+        d["pick_history"] = [x for x in d["pick_history"] if isinstance(x, dict)] \
+            if isinstance(d["pick_history"], list) else []
+    if "games_profiles" in d:
+        p = d["games_profiles"]
+        d["games_profiles"] = {k: v for k, v in p.items() if isinstance(k, str) and isinstance(v, dict)} \
+            if isinstance(p, dict) else {}
+    return d
 def _file():
     return paths.DATA / "settings.json"
 def load_settings(strict: bool = False) -> dict:
@@ -30,6 +82,15 @@ def load_settings(strict: bool = False) -> dict:
             return copy.deepcopy(_cache[1])  # callers edit nested dicts (strategy, games)
         try:
             text = p.read_text(encoding="utf-8-sig")  # tolerate BOM (Notepad, PowerShell)
+        except UnicodeDecodeError:
+            # не UTF-8 (другой редактор/кодировка): это битый файл, а не «занят антивирусом»
+            try:
+                os.replace(p, p.with_suffix(".json.bad"))
+            except OSError:
+                pass
+            if strict:
+                raise OSError("settings.json не в UTF-8") from None
+            return {}
         except OSError:  # locked by an antivirus/editor for a moment: not corrupt, keep the file
             if strict:
                 raise
@@ -44,6 +105,7 @@ def load_settings(strict: bool = False) -> dict:
             except OSError:
                 pass
             return {}
+        normalize(d)
         _cache = (m, d)
         return copy.deepcopy(d)
 def _write(d: dict) -> None:
@@ -72,6 +134,15 @@ def save_settings(**kw) -> None:
                     raise
                 time.sleep(0.2)
         _write(d)
+
+
+def replace_settings(data: dict) -> None:
+    """Полностью заменить settings.json (импорт резервной копии). Не merge: иначе старые ключи
+    из текущей установки переживут восстановление и смешаются с чужими."""
+    if not isinstance(data, dict):
+        raise ValueError("settings.json должен быть объектом")
+    with _lock:
+        _write(dict(data))
 def first_run() -> bool:
     """Write FIRST_RUN if there are no settings yet (fresh install). True if it did."""
     with _lock:

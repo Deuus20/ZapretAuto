@@ -36,6 +36,39 @@ def test_settings_with_bom(tmp_path, monkeypatch):
     (tmp_path / "settings.json").write_text('{"a": 1}', encoding="utf-8-sig")
     assert settings.load_settings() == {"a": 1}
 
+
+def test_settings_bad_encoding_is_quarantined_not_fatal(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    (tmp_path / "settings.json").write_bytes(b'{"a": "\xff"}')
+    settings._cache = None
+    assert settings.load_settings() == {}
+    assert (tmp_path / "settings.json.bad").exists()
+
+
+def test_malformed_known_settings_shapes_are_normalized(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "strategy": "ALT8", "auto_choice_zapret1": {"base": 5},
+        "games": {"ok.exe": {"ips": []}, "bad.exe": "x"}, "games_exclude": ["a.exe", 5],
+        "nocapture": {"a.exe": ["1.2.3.4", 5]}, "pick_history": [{"ok": 1}, "bad"],
+        "games_profiles": [], "last_pick": "x",
+    }), encoding="utf-8")
+    settings._cache = None
+    got = settings.load_settings()
+    assert "strategy" not in got and "auto_choice_zapret1" not in got
+    assert got["games"] == {"ok.exe": {"ips": []}}
+    assert got["games_exclude"] == ["a.exe"] and got["nocapture"] == {"a.exe": ["1.2.3.4"]}
+    assert got["pick_history"] == [{"ok": 1}] and got["games_profiles"] == {}
+    assert "last_pick" not in got
+
+
+def test_stats_bad_encoding_is_tolerated(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    (tmp_path / "stats.json").write_bytes(b'[{"t": 1, "k": "\xff"}]')
+    assert stats.summary() == {"days": 7, "checks": 0, "ok_pct": None, "repicks": 0, "last_repick": None,
+                               "crashes": 0, "ipset": 0, "uptime_h": 0.0, "switches": []}
+
 def test_user_domain_add_remove(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "LISTS", tmp_path)
     (tmp_path / "list-general-user.txt").write_text("# Never leave this file empty\ndomain.example.abc", encoding="utf-8")
@@ -65,6 +98,16 @@ def test_stats_daily_counts_problems(tmp_path, monkeypatch):
     assert {k: days[-1][k] for k in ("checks", "fails", "crashes", "repicks")} == \
         {"checks": 2, "fails": 1, "crashes": 1, "repicks": 1}
     assert all(d["checks"] == 0 for d in days[:-1])
+
+
+def test_stats_uptime_counts_a_start_older_than_the_window(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(paths, "DATA", tmp_path)
+    now = time.time()
+    (tmp_path / "stats.json").write_text(json.dumps(
+        [{"t": now - 10 * 86400, "k": "start"}]  # обход работает уже десять дней без stop
+    ), encoding="utf-8")
+    assert stats.summary(7)["uptime_h"] == 168.0
 
 def test_settings_nested_edit_does_not_leak_into_cache(monkeypatch, tmp_path):
     from app import paths, settings

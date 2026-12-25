@@ -65,6 +65,7 @@ def test_portable_swap_keeps_a_copy_and_marks_completion(tmp_path):
     """Обрыв посреди копирования не должен оставить смесь версий: рядом лежит копия, в конце, отметка."""
     ps = updater.portable_swap_command(tmp_path / "new", tmp_path / "root", tmp_path / "tmp")[-1]
     assert "update.done" in ps and "root.update-old" in ps and "zapretauto-backup" in ps
+    assert "portable-update.token" in ps and "Set-Content" in ps  # метка подписана одноразовым токеном
     assert "/XD data vendor" in ps and "$LASTEXITCODE -ge 8" in ps  # ошибка robocopy: старые файлы возвращаются
     assert "update.error.txt" in ps and "exit 1" in ps  # чужая папка/сбой копии: обновление отменяется
 
@@ -73,16 +74,18 @@ def test_interrupted_portable_update_is_rolled_back(tmp_path):
     root = tmp_path / "ZapretAuto"
     (root / "data").mkdir(parents=True)
     (root / "data" / "settings.json").write_text("{}", encoding="utf-8")
+    (root / "data" / "portable-update.token").write_text("tok-1", encoding="utf-8")
     (root / "ZapretAuto.exe").write_bytes(b"half new")  # копирование оборвалось на середине
     old = root.with_name(root.name + ".update-old")
     old.mkdir()
-    (old / ".zapretauto-backup").write_text("", encoding="utf-8")
+    (old / ".zapretauto-backup").write_text("tok-1", encoding="utf-8")
     (old / "ZapretAuto.exe").write_bytes(b"old exe")
     (old / "data").mkdir()
     (old / "data" / "settings.json").write_text('{"old": 1}', encoding="utf-8")
     assert updater.recover_portable(root) is True
     assert (root / "ZapretAuto.exe").read_bytes() == b"old exe"
     assert json.loads((root / "data" / "settings.json").read_text(encoding="utf-8")) == {}  # данные не откатываем
+    assert not (root / "data" / "portable-update.token").exists()
     assert not old.exists()
 
 
@@ -97,14 +100,30 @@ def test_foreign_backup_folder_is_not_touched(tmp_path):
     assert (foreign / "ZapretAuto.exe").read_bytes() == b"someone else's folder"
 
 
+def test_forged_backup_marker_without_matching_token_is_ignored(tmp_path):
+    root = tmp_path / "ZapretAuto"
+    root.mkdir()
+    (root / "ZapretAuto.exe").write_bytes(b"new")
+    (root / "data").mkdir()
+    (root / "data" / "portable-update.token").write_text("real-token", encoding="utf-8")
+    old = root.with_name(root.name + ".update-old")
+    old.mkdir()
+    (old / ".zapretauto-backup").write_text("attacker", encoding="utf-8")
+    (old / "ZapretAuto.exe").write_bytes(b"evil")
+    assert updater.recover_portable(root) is False
+    assert (root / "ZapretAuto.exe").read_bytes() == b"new"
+
+
 def test_completed_portable_update_only_cleans_up(tmp_path):
     root = tmp_path / "ZapretAuto"
     root.mkdir()
     (root / "ZapretAuto.exe").write_bytes(b"new")
     (root / "update.done").write_text("", encoding="utf-8")
+    (root / "data").mkdir()
+    (root / "data" / "portable-update.token").write_text("tok-2", encoding="utf-8")
     old = root.with_name(root.name + ".update-old")
     old.mkdir()
-    (old / ".zapretauto-backup").write_text("", encoding="utf-8")
+    (old / ".zapretauto-backup").write_text("tok-2", encoding="utf-8")
     (old / "ZapretAuto.exe").write_bytes(b"old")
     assert updater.recover_portable(root) is False
     assert (root / "ZapretAuto.exe").read_bytes() == b"new" and not old.exists()
@@ -221,6 +240,18 @@ def test_app_update_refuses_release_without_manifest(monkeypatch):
     assert (rel.tag, rel.manifest, rel.signature) == ("v99.0.0", None, None)
     with pytest.raises(RuntimeError, match="подписанного манифеста"):
         updater.app_update(log=lambda m: None)
+
+
+def test_app_update_rejects_asset_name_that_escapes_staging(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater, "_stage", lambda prefix: tmp_path)
+    monkeypatch.setattr(updater, "app_release", lambda: updater.AppRelease(
+        "v99.0.0", "..\\..\\evil.exe", "https://github.com/x/evil.exe",
+        "https://github.com/x/manifest.json", "https://github.com/x/manifest.json.sig"))
+    called = []
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **k: called.append(1))
+    with pytest.raises(RuntimeError, match="недопустимое имя"):
+        updater.app_update(log=lambda m: None)
+    assert not called
 
 def test_sign_release_tool_roundtrip(tmp_path, monkeypatch, capsys):
     from app import ed25519

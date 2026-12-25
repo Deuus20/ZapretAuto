@@ -92,6 +92,24 @@ def test_runtime_lock_has_hashes_for_every_pin():
         assert "--hash=sha256:" in block[1].split("\n\n", 1)[0], f"у {name}=={ver} нет хэшей"
 
 
+def test_dev_lock_has_hashes_for_every_pin():
+    """Dev-инструменты собирают exe и подписывают релиз: их версии тоже только из lock с хэшами."""
+    def norm(name: str) -> str:
+        return name.lower().replace("_", "-")
+    pins = {}
+    for line in (ROOT / "requirements-dev.txt").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "==" in line:
+            name, _, ver = line.partition("==")
+            pins[norm(name)] = ver.strip()
+    assert pins
+    lock = (ROOT / "requirements-dev.lock").read_text(encoding="utf-8")
+    for name, ver in pins.items():
+        block = lock.split(f"\n{name}=={ver}", 1)
+        assert len(block) == 2, f"{name}=={ver} нет в requirements-dev.lock"
+        assert "--hash=sha256:" in block[1].split("\n\n", 1)[0], f"у {name}=={ver} нет хэшей"
+
+
 def test_docs_do_not_restore_removed_features():
     """README и руководство не должны снова обещать удалённые обновление zapret, базу по провайдерам и стратегии игр."""
     files = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", *sorted((ROOT / "docs").glob("*.md"))]

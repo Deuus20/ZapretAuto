@@ -191,6 +191,92 @@ def test_auto_pick_keeps_current_unless_clearly_better(tmp_path, monkeypatch):
     lp = settings.load_settings()["last_pick"]
     assert lp["before"] == lp["score"] and lp["time"] > 0 and "services" in lp   # summary data for the GUI
 
+
+def test_test_strategy_uses_the_same_game_flags_as_a_normal_start(tmp_path, monkeypatch):
+    """Подбор проверяет ту же конфигурацию, что потом запустит окно: флаги игр и skip-адреса."""
+    settings.save_settings(game_tcp=True, game_udp=False, auto_hostlist=False,
+                           nocapture={"off.exe": ["9.9.9.9"]})
+    class R:
+        running = True
+        def __init__(self):
+            self.started = None
+            self.stopped = False
+        def start(self, s, *a, **kw):
+            self.started = (s, a, kw)
+        def stop(self):
+            self.stopped = True
+    r = R()
+    monkeypatch.setattr(tester, "probe_all", lambda ts: {t.key: 0.1 for t in ts})
+    monkeypatch.setattr(tester.time, "sleep", lambda s: None)
+    s = object()
+    res = tester.test_strategy(r, s, [tester.Target("T", "https://x")], warmup=0)
+    assert res == {"T": 0.1} and r.stopped
+    assert r.started == (s, (True, False, False, {"9.9.9.9"}), {})
+
+
+def test_fast_targets_take_one_per_group_without_speed_and_video(monkeypatch):
+    monkeypatch.setattr(tester, "target_group", lambda t: t.group or t.key)
+    targets = [
+        tester.Target("D1", "https://d1", group="g1"), tester.Target("D2", "https://d2", group="g1"),
+        tester.Target("YouTubeSpeed", "speed://youtube", group="g2"),
+        tester.Target("YouTubeVideo", "ytcdn://", group="g2"),
+        tester.Target("TelegramDC2", "tcp://1.2.3.4:443", group="g3"),
+    ]
+    got = tester.fast_targets(targets)
+    assert {t.key for t in got} == {"D1", "TelegramDC2"}
+
+
+def test_test_strategy_retries_one_dll_initialization_failure(monkeypatch):
+    class R:
+        running = False
+        def __init__(self):
+            self.attempts = 0
+        def start(self, *a, **k):
+            self.attempts += 1
+            self.running = self.attempts == 2
+        def exit_code(self):
+            return 0xC0000142 if self.attempts == 1 else None
+        def stop(self):
+            self.running = False
+    r = R()
+    monkeypatch.setattr(tester, "probe_all", lambda ts: {t.key: 0.1 for t in ts})
+    monkeypatch.setattr(tester.time, "sleep", lambda s: None)
+    assert tester.test_strategy(r, object(), [tester.Target("T", "https://x")], warmup=0) == {"T": 0.1}
+    assert r.attempts == 2
+
+
+def test_auto_pick_two_phases_and_readable_score(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    tester = _fake_pick_env(monkeypatch, tmp_path, baseline_ok=2)
+    targets = [
+        tester.Target("T0", "https://x0", group="G1"), tester.Target("T1", "https://x1", group="G1"),
+        tester.Target("T2", "https://x2", group="G2"), tester.Target("T3", "https://x3", group="G2"),
+        tester.Target("T4", "https://x4", group="G3"),
+        tester.Target("TelegramWeb", "https://web.telegram.org", group="G4"),
+        tester.Target("TelegramDC2", "tcp://149.154.167.50:443", group="G4"),
+    ]
+    monkeypatch.setattr(tester, "load_targets", lambda *a, **k: targets)
+    monkeypatch.setattr(tester, "target_group", lambda t: t.group or t.key)
+    all_s = [SimpleNamespace(name=f"S{i}") for i in range(5)]
+    from app import engine as enginemod
+    monkeypatch.setattr(enginemod, "strategies_for", lambda eng: all_s)
+    calls = []
+    def fake_test(runner, s, ts, warmup=0):
+        calls.append((s.name, len(ts)))
+        return {t.key: (0.1 if not t.key.startswith("TelegramDC") else None) for t in ts}
+    monkeypatch.setattr(tester, "test_strategy", fake_test)
+    tester._auto_pick(lambda m: None, lambda: False, "zapret1")
+    # 5 стратегий на быстром проходе (по цели из группы), затем не больше 3*ROUNDS полных прогонов
+    assert sum(1 for _name, n in calls if n == 4) == 5
+    assert sum(1 for _name, n in calls if n == len(targets)) == 3 * tester.ROUNDS
+    lp = settings.load_settings()["last_pick"]
+    assert lp["bypass_total"] == 5 * tester.ROUNDS and lp["bypass_score"] == 5 * tester.ROUNDS
+    assert lp["telegram"]["total"] == 2 * tester.ROUNDS
+    assert lp["telegram"]["needs_vpn"] is True
+    hist = settings.load_settings()["pick_history"]
+    assert len(hist) == 1 and hist[0]["why"] and hist[0]["candidates"]
+    assert hist[0]["telegram"]["needs_vpn"] is True
+
 def test_video_cdn_probe(monkeypatch):
     import sys
     import types

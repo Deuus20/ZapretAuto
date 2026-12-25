@@ -13,7 +13,7 @@
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\pip install --require-hashes -r requirements-dev.lock
 .venv\Scripts\python main.py
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m ruff check main.py app scripts tools tests

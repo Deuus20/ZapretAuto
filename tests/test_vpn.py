@@ -80,3 +80,16 @@ def test_vpn_left_out_of_capture(monkeypatch, tmp_path):
 def test_vpn_process_names():
     assert vpn.is_vpn_proc("Throne.exe") and vpn.is_vpn_proc("AmneziaVPN.exe") and vpn.is_vpn_proc("happ.exe")
     assert not vpn.is_vpn_proc("ThroneAndLiberty.exe") and not vpn.is_vpn_proc("whatsapp.exe")
+    assert vpn.VPN_RE.search("sing-box") and vpn.VPN_RE.search("Meta") and vpn.VPN_RE.search("Mihomo")
+
+
+def test_vpn_active_detects_process_and_route_not_only_adapter_name(monkeypatch):
+    monkeypatch.setattr(tester, "egress_adapter", lambda: "Ethernet")
+    monkeypatch.setattr(tester, "egress_ip", lambda: "10.8.0.2")
+    monkeypatch.setattr(vpn, "running_vpn_procs", lambda: ["sing-box.exe"])
+    monkeypatch.setattr(vpn, "physical_default_ip", lambda: "192.168.1.70")
+    assert tester.vpn_active() == "sing-box.exe"  # адаптер обычный, но default route ушёл в туннель
+    monkeypatch.setattr(tester, "egress_ip", lambda: "192.168.1.70")
+    assert tester.vpn_active() is None  # процесс есть, но трафик идёт напрямую
+    monkeypatch.setattr(tester, "egress_adapter", lambda: "sing-box")
+    assert tester.vpn_active() == "sing-box"

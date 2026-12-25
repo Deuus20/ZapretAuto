@@ -1196,6 +1196,76 @@ def test_gui_pick_summary(tmp_path, monkeypatch):
     finally:
         _close(app, w)
 
+
+def test_gui_pick_summary_separates_telegram_and_bypassable(tmp_path, monkeypatch):
+    app, w = _gui(tmp_path, monkeypatch, last_pick={
+        "score": 40, "total": 46, "bypass_score": 38, "bypass_total": 40, "before": 20,
+        "before_bypass": 18, "time": time.time(),
+        "services": {"Discord": True, "YouTube": True, "Telegram (приложение)": False},
+        "telegram": {"checked": True, "app": False, "web": True, "needs_vpn": True},
+    })
+    try:
+        shown = []
+        monkeypatch.setattr(w.tray, "showMessage", lambda *a: shown.append(a[1]))
+        w._pick_summary()
+        assert shown and "38 из 40 обходимых" in shown[0] and "было 18" in shown[0]
+        assert "Telegram требует VPN" in shown[0] and "Telegram (приложение)" not in shown[0]
+    finally:
+        _close(app, w)
+
+
+def test_gui_rollback_returns_previous_strategy_after_failure(tmp_path, monkeypatch):
+    current = {"base": "ALT8", "picks": {}}
+    previous = {"base": "ALT11", "picks": {}}
+    old_auto = {"base": "ALT12", "picks": {}}
+    app, w = _gui(tmp_path, monkeypatch, rollback={
+        "engine": "zapret1", "candidate": current, "previous": previous, "previous_auto": old_auto,
+        "at": time.time() - 301,
+    })
+    try:
+        started = []
+        monkeypatch.setattr(w, "start_runner", lambda: started.append(1) or True)
+        assert w._maybe_rollback() is True
+        st = settings.load_settings()
+        assert st["strategy"] == previous and st["rollback"] == {}
+        assert st["strategy_zapret1"] == previous and st["auto_choice_zapret1"] == old_auto
+        assert started == [1]
+    finally:
+        _close(app, w)
+
+
+def test_gui_rollback_waits_five_minutes(tmp_path, monkeypatch):
+    current = {"base": "ALT8", "picks": {}}
+    previous = {"base": "ALT11", "picks": {}}
+    app, w = _gui(tmp_path, monkeypatch, rollback={
+        "engine": "zapret1", "candidate": current, "previous": previous, "previous_auto": {},
+        "at": time.time() - 30,
+    })
+    try:
+        assert w._maybe_rollback() is False
+        assert settings.load_settings()["strategy"] == current
+        assert w._rollback_wait() > 200
+    finally:
+        _close(app, w)
+
+
+def test_gui_history_shows_why_and_telegram(tmp_path, monkeypatch):
+    entry = {
+        "time": time.time(), "engine": "zapret1", "label": "EXP",
+        "why": "EXP: на полной проверке 38 из 40 обходимых",
+        "candidates": [{"name": "EXP", "label": "EXP", "bypass": 38, "bypass_total": 40}],
+        "telegram": {"passed": 0, "total": 3, "needs_vpn": True},
+        "rejected": [{"name": "OLD", "why": "не запустилась"}],
+    }
+    app, w = _gui(tmp_path, monkeypatch, pick_history=[entry])
+    try:
+        assert w.hist_combo.count() == 1 and w.hist_combo.isEnabled()
+        text = w.hist_detail.text()
+        assert "EXP" in text and "38 из 40" in text and "Telegram требует VPN" in text
+        assert "OLD" in text
+    finally:
+        _close(app, w)
+
 def test_gui_follows_windows_theme(tmp_path, monkeypatch):
     from app.gui import style
     app, w = _gui(tmp_path, monkeypatch)

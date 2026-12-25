@@ -300,12 +300,16 @@ class PagesMixin(WindowBase):
         b2 = q(QPushButton("Добавить игру…"), objectName="tonal")
         b2.setToolTip("Выбрать exe игры вручную, если она не нашлась сама")
         b2.clicked.connect(self.add_game)
+        self.btn_game_profile = q(QPushButton("Профиль игры…"), objectName="tonal")
+        self.btn_game_profile.setToolTip("Свои порты, домены серверов и обход сайтов выбранной игры")
+        self.btn_game_profile.clicked.connect(self.edit_game_profile)
         b4 = q(QPushButton("Поделиться адресами…"), objectName="text")
         b4.setToolTip("Отправить найденные серверы игр в общую базу: у других игра заработает с первого запуска. "
                       "Отправляются только адреса серверов, без вашего IP. Нужен аккаунт GitHub.")
         b4.clicked.connect(self.share_games)
         self.table.itemChanged.connect(self._on_game_check)  # «Обход»: a checkbox per game
         r.addWidget(b2)
+        r.addWidget(self.btn_game_profile)
         r.addStretch()
         r.addWidget(b4)
         lay.addLayout(r)
@@ -474,6 +478,27 @@ class PagesMixin(WindowBase):
         r.addStretch()
         ul.addLayout(r)
         bl.addWidget(upd)
+        bl.addWidget(q(QLabel("Резервная копия"), objectName="section"))
+        bbox = q(QFrame(), objectName="group")
+        blay = QVBoxLayout(bbox)
+        blay.setContentsMargins(16, 14, 16, 16)
+        blay.setSpacing(8)
+        blay.addWidget(q(QLabel("Настройки и свои пресеты одним zip-файлом: для переустановки или другого ПК. "
+                                "При импорте текущие файлы сохраняются в data/import-backup."),
+                         objectName="muted", wordWrap=True))
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        self.btn_export_backup = q(QPushButton("Экспортировать настройки и пресеты"), objectName="tonal")
+        self.btn_export_backup.setToolTip("Сохранить settings.json и файлы из data/presets в zip")
+        self.btn_export_backup.clicked.connect(self.export_backup)
+        self.btn_import_backup = q(QPushButton("Импортировать"), objectName="tonal")
+        self.btn_import_backup.setToolTip("Восстановить настройки и пресеты из zip; применится после перезапуска")
+        self.btn_import_backup.clicked.connect(self.import_backup)
+        brow.addWidget(self.btn_export_backup)
+        brow.addWidget(self.btn_import_backup)
+        brow.addStretch()
+        blay.addLayout(brow)
+        bl.addWidget(bbox)
         bl.addStretch(1)
         area.setWidget(body)
         lay.addWidget(area, 1)
@@ -519,7 +544,8 @@ class PagesMixin(WindowBase):
         drow.addWidget(self.btn_report)
         drow.addStretch()
         lay.addLayout(drow)
-        self.diag_hint = q(QLabel("Пока не проверяли. «Найти проблемы» занимает пару секунд и обход не трогает."),
+        self.diag_hint = q(QLabel("Пока не проверяли. «Найти проблемы» занимает пару секунд; для проверки белых "
+                                   "списков обход ненадолго останавливается и потом включается сам."),
                            objectName="muted", wordWrap=True)
         lay.addWidget(self.diag_hint)
         self.diag_table = QTableWidget(0, 3)
@@ -547,11 +573,74 @@ class PagesMixin(WindowBase):
         self.lbl_stats = q(QLabel(), wordWrap=True, textFormat=Qt.TextFormat.RichText)
         sl.addWidget(self.lbl_stats)
         lay.addWidget(stats)
+        lay.addWidget(q(QLabel("Последние подборы"), objectName="section"))
+        self.hist_combo = fit_combo(QComboBox())
+        self.hist_combo.setAccessibleName("История подборов")
+        self.hist_combo.setToolTip("Последние 10 подборов: движок, результат и почему выбран этот вариант")
+        self.hist_combo.currentIndexChanged.connect(lambda _i: self._show_history())
+        lay.addWidget(self.hist_combo)
+        self.hist_detail = q(QLabel(), objectName="muted", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        lay.addWidget(self.hist_detail)
         self.logbox = q(QPlainTextEdit(), readOnly=True)
         self.logbox.setMaximumBlockCount(5000)  # runs for weeks: keep the widget small
         self.logbox.setPlaceholderText("Пока ничего не записано: программа пишет сюда запуски, проверки и подбор.")
         lay.addWidget(self.logbox, 1)
+        self.fill_history()
         return page
+
+    def fill_history(self):
+        """Заполнить список последних подборов. Первый пункт — самый свежий."""
+        combo, detail = getattr(self, "hist_combo", None), getattr(self, "hist_detail", None)
+        if combo is None or detail is None:
+            return
+        hist = self.settings.get("pick_history")
+        hist = [e for e in (hist if isinstance(hist, list) else []) if isinstance(e, dict)]
+        combo.blockSignals(True)
+        combo.clear()
+        if not hist:
+            combo.addItem("Подборов ещё не было")
+            combo.setEnabled(False)
+            detail.setText("После первого подбора здесь появится объяснение, почему выбрана стратегия.")
+        else:
+            for e in reversed(hist[-10:]):
+                t = e.get("time")
+                try:
+                    if not isinstance(t, (int, float)) or isinstance(t, bool):
+                        raise ValueError("no time")
+                    when = time.strftime("%d.%m %H:%M", time.localtime(float(t)))
+                except (TypeError, ValueError, OSError, OverflowError):
+                    when = "?"
+                label = str(e.get("label") or "?")[:80]
+                combo.addItem(f"{when} · {enginemod.title(e.get('engine'))} · {label}", e)
+            combo.setEnabled(True)
+            combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+        self._show_history()
+
+    def _show_history(self):
+        """Подробности выбранного подбора: полная проверка, причины выбора и отказов."""
+        combo, detail = getattr(self, "hist_combo", None), getattr(self, "hist_detail", None)
+        if combo is None or detail is None:
+            return
+        e = combo.currentData()
+        if not isinstance(e, dict):
+            detail.setText("После первого подбора здесь появится объяснение, почему выбрана стратегия.")
+            return
+        lines = [f"Почему: {e.get('why', '—')}"]
+        rows = [r for r in (e.get("candidates") or []) if isinstance(r, dict)]
+        if rows:
+            lines.append("Полная проверка: " + "; ".join(
+                f"{r.get('label', r.get('name', '?'))} — {r.get('bypass', '?')} из {r.get('bypass_total', '?')}"
+                for r in rows))
+        tg = e.get("telegram") or {}
+        if tg.get("needs_vpn"):
+            lines.append("Telegram требует VPN: его серверы блокируются по IP, обход тут не помогает.")
+        rejected = [r for r in (e.get("rejected") or []) if isinstance(r, dict)]
+        if rejected:
+            shown = "; ".join(f"{r.get('name', '?')} — {r.get('why', '?')}" for r in rejected[:8])
+            more = f" и ещё {len(rejected) - 8}" if len(rejected) > 8 else ""
+            lines.append("Отказы: " + shown + more)
+        detail.setText("\n".join(lines))
 
     def _page_lists(self) -> QWidget:
         page, lay = self._page()
@@ -893,13 +982,25 @@ class PagesMixin(WindowBase):
         lp = self.settings.get("last_pick") or {}
         if not lp.get("total") or time.time() - lp.get("time", 0) > 600:
             return
-        line = f"Готово: {self.describe()}, проходит {lp['score']} из {lp['total']} проверок"
-        if lp.get("before") is not None:
-            line += f" (было {lp['before']})"
+        if "bypass_total" in lp:
+            line = (f"Готово: {self.describe()}, проходит {lp['bypass_score']} из {lp['bypass_total']} "
+                    "обходимых")
+            before = lp.get("before_bypass")
+        else:
+            line = f"Готово: {self.describe()}, проходит {lp['score']} из {lp['total']} проверок"
+            before = lp.get("before")
+        if before is not None:
+            line += f" (было {before})"
         if lp.get("services"):
             self.set_chips(lp["services"])
-            bad = [k for k, v in lp["services"].items() if not v and k != "Скорость YouTube"]
+            bad = [k for k, v in lp["services"].items()
+                   if not v and k != "Скорость YouTube" and not k.startswith("Telegram")]
             if bad:
                 line += ". Не открывается: " + ", ".join(bad)
+        tg = lp.get("telegram") or {}
+        if tg.get("needs_vpn"):
+            line += ". Telegram требует VPN (обход по IP не помогает)"
+        elif tg.get("checked") and tg.get("web") is False:
+            line += ". Telegram (веб) не открывается"
         self.log(line)
         self.notify(line)

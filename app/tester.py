@@ -1,9 +1,11 @@
 """Probe targets through each strategy, score them, build the best mix."""
 import bisect
 import contextlib
+import functools
 import json
 import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,6 +24,18 @@ TIMEOUT = 4
 ROUNDS = 2
 KEEP_MARGIN = 2  # finals: a new strategy must beat the current one by MORE than this many passed probes
 WARMUP = 1.5
+FAST_FINALS = 3  # сколько стратегий быстрого прохода идёт в полную проверку (плюс микс и текущая)
+FAST_TARGET_COUNT = 8  # 6-8 ключевых целей, по одной из группы профилей
+INSTANT_LAUNCH_FAILURES = (0xC0000142, -1073741502)  # DLL init failed: разовый сбой запуска winws2
+PROBE_LOCK = threading.RLock()  # BIND глобальный: фоновые проверки не должны перемешивать source IP
+
+
+def _serialized(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with PROBE_LOCK:
+            return fn(*a, **kw)
+    return wrapper
 @dataclass
 class Target:
     key: str
@@ -113,7 +127,19 @@ def egress_adapter() -> str | None:
     return next((n for n, addrs in psutil.net_if_addrs().items() if any(a.address == ip for a in addrs)), None)
 def vpn_active() -> str | None:
     a = egress_adapter()
-    return a if a and VPN_RE.search(a) else None
+    if a and VPN_RE.search(a):
+        return a
+    # Адаптер может называться никак не по-впновски (Meta, tun, свой драйвер), а VPN-клиент
+    # (sing-box, clash, mihomo, ...) при этом держит туннель. Различаем это по процессу и маршрутам:
+    # процесс есть, а выход в интернет идёт не через физический default route.
+    from . import vpn as vpnmod
+    procs = vpnmod.running_vpn_procs()
+    if not procs:
+        return None
+    ip, phys = egress_ip(), vpnmod.physical_default_ip()
+    if ip and phys and ip != phys:
+        return procs[0]
+    return None
 # used when upstream renames or drops utils/targets.txt: the pick and the checks must not crash
 FALLBACK_TARGETS = """
 DiscordMain = "https://discord.com"
@@ -348,6 +374,7 @@ def probe(t: Target) -> float | None:
     if status == 451 or BLOCK_PAGE.search(final):  # ISP stub page
         return None
     return time.perf_counter() - t0
+@_serialized
 def probe_all(targets: list[Target]) -> dict[str, float | None]:
     with ThreadPoolExecutor(max(1, min(len(targets), 24))) as ex:  # all at once: wall time = slowest probe
         return dict(zip((t.key for t in targets), ex.map(probe, targets)))
@@ -357,15 +384,27 @@ def score(res: dict[str, float | None]) -> tuple[int, float]:
 def test_strategy(runner: Runner, s: strategies.StrategyLike, targets, warmup: float = WARMUP) -> dict | None:
     """Run a candidate behind the bypass and probe the targets.
 
-    Подбор не передаёт game_tcp/game_udp и skip-адреса: это флаги игрового фильтра, они не влияют на
-    проверки целей (Discord/YouTube/Telegram). При обычном запуске окно передаёт их в Runner.start само."""
+    Проверяем ровно ту конфигурацию, которая потом пойдёт в работу: игровые флаги, авто-хостлист и
+    адреса выключенных игр (skip) берутся из настроек, как их передаёт окно при обычном запуске. Раньше
+    подбор запускал стратегию без них, и выигравшая комбинация могла вести себя иначе после включения."""
+    cfg = load_settings()
+    game_tcp, game_udp = bool(cfg.get("game_tcp")), bool(cfg.get("game_udp"))
+    skip = {ip for ips in (cfg.get("nocapture") or {}).values()
+            if isinstance(ips, (list, tuple, set)) for ip in ips if isinstance(ip, str)}
     try:
-        try:
-            runner.start(s, auto_hostlist=load_settings().get("auto_hostlist", True))  # test what will run
-        except Exception:  # noqa: BLE001 (one broken mix/strategy must not abort the whole pick)
-            return None
-        time.sleep(warmup)
-        if not runner.running:
+        for attempt in range(2):
+            try:
+                runner.start(s, game_tcp, game_udp, cfg.get("auto_hostlist", True), skip)  # test what will run
+            except Exception:  # noqa: BLE001 (one broken mix/strategy must not abort the whole pick)
+                return None
+            time.sleep(warmup)
+            if runner.running:
+                break
+            # 0xC0000142 (DLL initialization failed) у winws2 бывает разовым: один повтор, а не потеря
+            # стратегии из-за случайного сбоя. Другие коды и второй такой же сбой не повторяем.
+            code = getattr(runner, "exit_code", lambda: None)()
+            if attempt == 0 and code in INSTANT_LAUNCH_FAILURES:
+                continue
             return None
         res = probe_all(targets)
         return res if runner.running else None  # winws died during probing
@@ -417,6 +456,16 @@ def quick_check(light: bool = False, speed: bool = False) -> dict[str, bool]:
     light=True skips the ~1 MB YouTube speed test (periodic background checks: ~144 MB/day otherwise).
     speed=True adds a short 320 KB sample instead: an hourly check that catches throttling.
     Свои адреса и скрытые встроенные проверки берутся из настроек (карточка «Проверки» в «Настройках»)."""
+    global BIND
+    with PROBE_LOCK:
+        old = BIND
+        try:
+            return _quick_check(light, speed)
+        finally:
+            BIND = old
+
+
+def _quick_check(light: bool = False, speed: bool = False) -> dict[str, bool]:
     global BIND
     from . import vpn as vpnmod
     if egress_ip() is None:
@@ -486,6 +535,55 @@ def blocked_reason() -> str | None:
     return _blocked
 
 
+_FAST_PRIORITY = {
+    "DiscordMain": 0, "YouTubeWeb": 1, "TelegramWeb": 2, "TelegramDC2": 3,
+    "STUN_Google19302": 4, "YouTubeQUIC": 5, "DiscordQUIC": 6, "STUN_Cloudflare3478": 7,
+    "GitHub": 8, "FastlyPyPI": 9,
+}
+
+
+def fast_targets(targets: list[Target]) -> list[Target]:
+    """6-8 ключевых целей для быстрого прохода: по одной из каждой группы и без скорости/видео.
+
+    Группа - это профиль, который обслуживает цель. Если в неё входят только скорость/видео, группа
+    в быстрый проход не попадает: их всё равно проверяют на полном этапе у финалистов."""
+    by_group: dict[str, Target] = {}
+    for t in targets:
+        if t.is_speed or t.url == "ytcdn://":
+            continue
+        try:
+            group = target_group(t)
+        except Exception:  # noqa: BLE001 (битый список не должен срывать подбор)
+            group = t.group or t.key
+        old = by_group.get(group)
+        if old is None or _FAST_PRIORITY.get(t.key, 50) < _FAST_PRIORITY.get(old.key, 50):
+            by_group[group] = t
+    picked = sorted(by_group.values(), key=lambda t: (_FAST_PRIORITY.get(t.key, 50), t.key))
+    return picked[:FAST_TARGET_COUNT]
+
+
+def _pick_counts(runs: list[dict], targets: list[Target]) -> dict[str, int]:
+    """Сколько проверок прошло, отдельно по обходимым целям и Telegram (его IP режется, VPN не поможет)."""
+    tg = {t.key for t in targets if t.key.startswith("Telegram")}
+    out = {"passed": 0, "total": 0, "bypass_passed": 0, "bypass_total": 0,
+           "telegram_passed": 0, "telegram_total": 0}
+    for r in runs:
+        for t in targets:
+            if t.key not in r:
+                continue
+            ok = r[t.key] is not None
+            out["total"] += 1
+            out["passed"] += ok
+            if t.key in tg:
+                out["telegram_total"] += 1
+                out["telegram_passed"] += ok
+            else:
+                out["bypass_total"] += 1
+                out["bypass_passed"] += ok
+    return out
+
+
+@_serialized
 def auto_pick(log=print, stop=lambda: False, ignore_dns: bool = False,
               engine: str | None = None) -> dict:
     """Test every strategy, mix the best profile per group, save to data/settings.json.
@@ -562,24 +660,31 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
         log(f"Сейчас почти ничего не блокируется ({base_ok} из {n} без обхода), сравнивать стратегии не на чем. "
             "Текущая стратегия сохранена; подберите заново днём, если что-то перестанет работать.")
         return current
+    fast = fast_targets(targets)
+    if not fast:  # в целях только скорость/видео (свои проверки): быстрому проходу нечего брать
+        fast = targets[:FAST_TARGET_COUNT]
+    fast_keys = {t.key for t in fast}
+    nf = len(fast)
+    log(f"Быстрый проход: {nf} ключевых целей, {len(all_s)} стратегий")
     for i, s in enumerate(all_s, 1):
         if stop():
             return {}  # «подбор отменён» пишет окно: иначе строка дублировалась
-        r = test_strategy(runner, s, targets)
+        r = test_strategy(runner, s, fast)
         results[s.name] = r
-        log(f"[{i}/{len(all_s)}] {s.name}: " + ("не запустилась" if r is None else f"{score(r)[0]} из {n}"))
+        log(f"[{i}/{len(all_s)}] {s.name}: " + ("не запустилась" if r is None else f"{score(r)[0]} из {nf}"))
     tested = {s.name: s for s in all_s if results[s.name]}
     if not tested:
         log("Ни одна стратегия не запустилась (WinDivert/антивирус?). Откройте «Диагностику».")
         return {}
     best = max(tested.values(), key=lambda s: score(results[s.name]))
-    if score(results[best.name])[0] <= base_ok and base_ok < n:
-        log("Ни одна стратегия не улучшила доступ, выбор не изменён.")
-        return {}
     picks = {}
     mixed = None
-    for g in set(groups.values()):
-        keys = [k for k, v in groups.items() if v == g]
+    for g in sorted(set(groups.values())):
+        # В быстром проходе по одной цели на группу: сравниваем только её. Остальные цели группы
+        # проверяются на полном этапе у финалистов и отсеивают случайную замену.
+        keys = [k for k, v in groups.items() if v == g and k in fast_keys]
+        if not keys:
+            continue
         winner = max(tested.values(), key=lambda s: score({k: results[s.name][k] for k in keys}))
         w_ok = score({k: results[winner.name][k] for k in keys})[0]
         b_ok = score({k: results[best.name][k] for k in keys})[0]
@@ -594,9 +699,9 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
                 mixed = strategies2.mix("mix", {g: tested[n] for g, n in picks.items()}, best)
             except ValueError as e:  # разные определения blob/lua-init у выбранных профилей
                 log(f"Комбинация 2.0.0 не собрана: {e}")
-    # single runs are noisy: re-test finalists several times and sum successes
-    finalists = sorted(tested.values(), key=lambda s: score(results[s.name]), reverse=True)[:3] + \
-        ([mixed] if mixed else [])
+    # single runs are noisy: полный набор целей и несколько прогонов только для 3-5 финалистов
+    ranked = sorted(tested.values(), key=lambda s: score(results[s.name]), reverse=True)
+    finalists = ranked[:FAST_FINALS] + ([mixed] if mixed else [])
     cur_s = None
     if current and isinstance(current, dict):  # working strategy competes too: switching costs, it must be beaten
         by = {s.name: s for s in all_s}
@@ -617,6 +722,7 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
             if cur_s:
                 finalists.append(cur_s)
     totals = {}
+    candidates: list[dict] = []
     log("Финальная проверка лучших вариантов…")
     for s in finalists:
         if stop():
@@ -625,15 +731,25 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
         totals[s.name] = (sum(score(r)[0] for r in runs), sum(score(r)[1] for r in runs))
         results[f"final:{s.name}"] = runs
         label = {"mix": "комбинация", "current": "текущая"}.get(s.name, s.name)
-        log(f"  {label}: {totals[s.name][0]} из {n * ROUNDS}")
+        c = _pick_counts(runs, targets)
+        tg = f", Telegram: {c['telegram_passed']} из {c['telegram_total']}" if c["telegram_total"] else ""
+        log(f"  {label}: {c['bypass_passed']} из {c['bypass_total']} обходимых{tg}")
+        candidates.append({"name": s.name, "label": label, "bypass": c["bypass_passed"],
+                           "bypass_total": c["bypass_total"], "telegram": c["telegram_passed"],
+                           "telegram_total": c["telegram_total"], "runs": len(runs)})
     win = max(totals, key=lambda k: totals[k][0])
+    margin_note = ""
     if cur_s and win != "current" and totals[win][0] - totals["current"][0] <= KEEP_MARGIN:
         log(f"Новые варианты не лучше текущей стратегии заметно (не больше чем на {KEEP_MARGIN}), оставляю текущую.")
+        margin_note = (f"новые варианты не лучше текущей заметно (разница не больше {KEEP_MARGIN} проверок)")
         win = "current"
     if totals[win][0] <= 0:
         # Все финальные прогоны провалились (сеть пропала, WinDivert не дал запуститься): не записываем
         # победителя с нулём успехов и не подменяем им рабочую стратегию.
         log("Ни один финальный вариант не прошёл проверки (0 успехов), выбор не изменён.")
+        return {}
+    if win != "current" and totals[win][0] <= base_ok * ROUNDS:
+        log("Ни одна стратегия не улучшила доступ, выбор не изменён.")
         return {}
     if win == "current" and current:
         choice: dict = current
@@ -642,10 +758,55 @@ def _auto_pick(log, stop, engine: str = "zapret1") -> dict:
                   if win == "mix" else {"base": win, "picks": {}})
     paths.DATA.mkdir(exist_ok=True)
     (paths.DATA / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+    win_runs = results[f"final:{win}"]
+    counts = _pick_counts(win_runs, targets)
+    before_counts = _pick_counts(results["final:current"], targets) if cur_s else None
+    services = _services(win_runs)
+    tg_app = services.get("Telegram (приложение)")
+    winner_row = next((r for r in candidates if r["name"] == win), None)
+    if winner_row is None:  # победитель всегда есть среди финалистов; защита для типов/будущих правок
+        winner_row = {"name": win, "label": win, "bypass": 0, "bypass_total": 0,
+                      "telegram": 0, "telegram_total": 0, "runs": 0}
+    rivals = [r for r in candidates if r["name"] != win]
+    rival_txt = ""
+    if rivals:
+        close = max(rivals, key=lambda r: (r["bypass"], -r["bypass_total"]))
+        rival_txt = f"; ближайший вариант {close['label']} — {close['bypass']} из {close['bypass_total']}"
+    if win == "current":
+        why = margin_note or "текущая стратегия на полной проверке оказалась не хуже новых"
+    elif win == "mix":
+        names = [best.name] + [n for n in dict.fromkeys(picks.values()) if n != best.name]
+        why = ("комбинация собрана из лучших профилей групп: " + " + ".join(names) +
+               f"; на полной проверке {winner_row['bypass']} из {winner_row['bypass_total']} обходимых" +
+               rival_txt)
+    else:
+        why = (f"{win}: на полной проверке {winner_row['bypass']} из {winner_row['bypass_total']} обходимых" +
+               rival_txt)
+    not_started = [{"name": s.name, "why": "не запустилась"} for s in all_s if results.get(s.name) is None]
+    fast_dropped = [{"name": s.name, "why": f"быстрый проход: {score(results[s.name])[0]} из {nf}"}
+                    for s in ranked[FAST_FINALS:]]
+    history_entry = {"time": time.time(), "engine": engine, "choice": choice,
+                     "label": ("комбинация" if win == "mix" else
+                               "текущая" if win == "current" else choice["base"]),
+                     "why": why, "candidates": candidates, "telegram": {
+                         "passed": counts["telegram_passed"], "total": counts["telegram_total"],
+                         "needs_vpn": tg_app is False},
+                     "rejected": not_started + fast_dropped, "runs": len(win_runs)}
+    old_history = load_settings().get("pick_history")
+    history = old_history if isinstance(old_history, list) else []
+    history = [e for e in history if isinstance(e, dict)][-9:] + [history_entry]
     save_settings(strategy=choice, auto_choice=choice,  # auto_choice: what «Авто» in the GUI switches back to
-                  last_pick={"score": totals[win][0], "total": len(targets) * ROUNDS, "time": time.time(),
+                  last_pick={"score": totals[win][0], "total": counts["total"], "time": time.time(),
+                             "engine": engine, "choice": choice,
+                             "bypass_score": counts["bypass_passed"], "bypass_total": counts["bypass_total"],
                              "before": totals["current"][0] if cur_s else None,
-                             "services": _services(results[f"final:{win}"])})
+                             "before_bypass": before_counts["bypass_passed"] if before_counts else None,
+                             "telegram": {"checked": "Telegram (приложение)" in services,
+                                          "app": tg_app, "web": services.get("Telegram (веб)"),
+                                          "passed": counts["telegram_passed"], "total": counts["telegram_total"],
+                                          "needs_vpn": tg_app is False},
+                             "services": services},
+                  pick_history=history)
     if choice["picks"]:  # name what was mixed, not just "a combination"
         names = [choice["base"]] + [n for n in dict.fromkeys(choice["picks"].values()) if n != choice["base"]]
         log("Готово. Выбрано: комбинация " + " + ".join(names))

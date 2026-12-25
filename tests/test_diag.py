@@ -330,9 +330,37 @@ def test_flowseal_hosts_only_known_sites(monkeypatch):
     from app import diag
     good = "".join(f"1.2.3.{i} gateway{i}.discord.com\n" for i in range(10))
     text = good + "6.6.6.6 sberbank.ru\n6.6.6.6 evildiscord.com\n6.6.6.6 discord.com.evil.net\n"
-    monkeypatch.setattr(requests, "get", lambda *a, **k: type("R", (), {"text": text})())
+    class R:
+        status_code = 200
+        headers = {}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_content(self, size):
+            yield text.encode("utf-8")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: R())
     hosts = [h for _, h in diag.flowseal_hosts()]
     assert len(hosts) == 10 and all(h.endswith(".discord.com") for h in hosts)
+
+
+def test_flowseal_hosts_refuses_oversized_response(monkeypatch):
+    import requests
+
+    from app import diag
+    class R:
+        status_code = 200
+        headers = {}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_content(self, size):
+            yield b"1.2.3.4 discord.com\n" * 10
+    monkeypatch.setattr(requests, "get", lambda *a, **k: R())
+    monkeypatch.setattr(diag, "MAX_HOSTS_BYTES", 32)
+    with pytest.raises(ValueError, match="больше лимита"):
+        diag.flowseal_hosts()
 
 def test_hosts_block_without_end_keeps_user_lines():
     from app import diag

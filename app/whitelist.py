@@ -42,13 +42,17 @@ def diag_item(rep: dict) -> dict:
 
 def check() -> dict:
     """Опросить обе группы как есть: вызывать при остановленном обходе и без VPN."""
-    tester.BIND = None  # прямой путь: с адресом VPN проверка показала бы его, а не провайдера
-    names = list(ALLOWED) + list(BLOCKED)
-    urls = list(ALLOWED.values()) + list(BLOCKED.values())
-    targets = [tester.Target(f"wl{i}", url) for i, url in enumerate(urls)]
-    res = tester.probe_all(targets)
-    ok = [res[t.key] is not None for t in targets]
-    n = len(ALLOWED)
-    return {"verdict": verdict(sum(ok[:n]), n, sum(ok[n:])),
-            "allowed": dict(zip(names[:n], ok[:n], strict=True)),
-            "blocked": dict(zip(names[n:], ok[n:], strict=True))}
+    with tester.PROBE_LOCK:
+        try:
+            tester.BIND = None  # прямой путь: с адресом VPN проверка показала бы его, а не провайдера
+            names = list(ALLOWED) + list(BLOCKED)
+            urls = list(ALLOWED.values()) + list(BLOCKED.values())
+            targets = [tester.Target(f"wl{i}", url) for i, url in enumerate(urls)]
+            res = tester.probe_all(targets)
+            ok = [res[t.key] is not None for t in targets]
+            n = len(ALLOWED)
+            return {"verdict": verdict(sum(ok[:n]), n, sum(ok[n:])),
+                    "allowed": dict(zip(names[:n], ok[:n], strict=True)),
+                    "blocked": dict(zip(names[n:], ok[n:], strict=True))}
+        finally:
+            tester.BIND = None  # проверка идёт напрямую; прежний адрес VPN после неё не оставляем

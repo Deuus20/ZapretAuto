@@ -9,7 +9,7 @@ import os
 import socket
 import struct
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from statistics import median
 
 import requests
@@ -81,14 +81,17 @@ def parse_answers(data: bytes, qid: int) -> set[str] | None:
     if len(data) < 12:
         return None
     rid, flags, qd, an = struct.unpack("!HHHH", data[:8])
-    if rid != qid or not flags & 0x8000 or (flags & 0xF) != 0 or qd != 1:
+    # TC: ответ обрезан (UDP-пакет не влез) - это не полный набор адресов. ANCOUNT больше лимита тоже
+    # означает, что мы видели бы только часть ответа: лучше считать его неполным, чем гадать по обрывку.
+    if rid != qid or not flags & 0x8000 or (flags & 0xF) != 0 or flags & 0x0200 or qd != 1 \
+            or an > MAX_ANSWER:
         return None
     off = _skip_name(data, 12)
     if off is None or off + 4 > len(data):
         return None
     off += 4  # QTYPE + QCLASS
     out: set[str] = set()
-    for _ in range(min(an, MAX_ANSWER)):
+    for _ in range(an):
         off = _skip_name(data, off)
         if off is None or off + 10 > len(data):
             return None
@@ -135,7 +138,10 @@ def doh_query(url: str, name: str, timeout: float = DOH_TIMEOUT, session: reques
 
 
 def baseline(names=CHECK_DOMAINS) -> dict[str, set[str]]:
-    """Эталонные ответы от первого рабочего DoH. Пусто, если все DoH заблокированы (так бывает)."""
+    """Эталонные ответы от первого рабочего DoH. Пусто, если все DoH заблокированы (так бывает).
+
+    Ждём первый готовый ответ, а не первый резолвер в списке: медленный Cloudflare не должен задерживать
+    проверку, если Google уже ответил. Остальные потоки просят остановиться, но не блокируют возврат."""
     def one(entry) -> dict[str, set[str]] | None:
         _n, _ips, doh = entry
         if not doh:
@@ -149,11 +155,23 @@ def baseline(names=CHECK_DOMAINS) -> dict[str, set[str]]:
                 got[n] = answers
         return got
 
-    with ThreadPoolExecutor(len(RESOLVERS)) as ex:
-        for got in ex.map(one, RESOLVERS):
-            if got:
-                return got
-    return {}
+    ex = ThreadPoolExecutor(len(RESOLVERS), thread_name_prefix="dns-doh")
+    pending = {ex.submit(one, entry) for entry in RESOLVERS}
+    try:
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for f in done:
+                try:
+                    got = f.result()
+                except Exception:  # noqa: BLE001 (чужой сбой не должен отменять остальные DoH)
+                    got = None
+                if got:
+                    return got
+        return {}
+    finally:
+        for f in pending:
+            f.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _bogus(ip: str) -> bool:
@@ -179,7 +197,10 @@ def check(server: str, baseline_answers: dict[str, set[str]]) -> dict:
             forged.append(n)
         elif ref and n in FORGE_STRICT and not (got & ref):
             forged.append(n)
-    status = "down" if not answers else ("forged" if forged else "ok")
+    # «ok» только если ответили все домены: резолвер, который молчит на Discord/YouTube, не годится для
+    # обхода их блокировки, даже если ya.ru он резолвит. Иначе частичный ответ выглядел бы как рабочий.
+    status = ("down" if not answers else "forged" if forged else
+              "partial" if len(answers) < len(CHECK_DOMAINS) else "ok")
     return {"server": server, "status": status, "ms": round(median(times) * 1000, 1) if times else None,
             "answers": answers, "forged": forged}
 
@@ -210,7 +231,7 @@ def rank(log=print) -> list[dict]:
 
     with ThreadPoolExecutor(max(len(candidates), 1)) as ex:
         results = list(ex.map(one, candidates))
-    order = {"ok": 0, "forged": 1, "down": 2}
+    order = {"ok": 0, "forged": 1, "partial": 2, "down": 3}
     results.sort(key=lambda r: (order[r["status"]], r["ms"] if r["ms"] is not None else 1e9))
     for r in results:
         log(describe(r))
@@ -221,6 +242,9 @@ def describe(r: dict) -> str:
     tail = "" if r["status"] != "ok" else f", {r['ms']} мс" + (", DoH работает" if r.get("doh") else ", без DoH")
     if r["status"] == "forged":
         return f"{r['name']}: подменяет ответы ({', '.join(r['forged'])})"
+    if r["status"] == "partial":
+        got = len(r.get("answers") or {})
+        return f"{r['name']}: отвечает не на все домены ({got} из {len(CHECK_DOMAINS)})"
     if r["status"] == "down":
         return f"{r['name']}: не отвечает"
     return f"{r['name']}: ответы верные{tail}"

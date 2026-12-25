@@ -8,12 +8,13 @@ from app import diag, lists, tester
 def _with_direct_path(fn):
     """Выполнить проверку мимо VPN и вернуть BIND как был: иначе он останется для следующих проб."""
     from app import vpn
-    old = tester.BIND
-    tester.BIND = vpn.bind_ip() if tester.vpn_active() else None
-    try:
-        return fn()
-    finally:
-        tester.BIND = old
+    with tester.PROBE_LOCK:
+        old = tester.BIND
+        tester.BIND = vpn.bind_ip() if tester.vpn_active() else None
+        try:
+            return fn()
+        finally:
+            tester.BIND = old
 
 
 def _site_check(dom: str, running: bool) -> str:

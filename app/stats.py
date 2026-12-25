@@ -16,6 +16,8 @@ def _load(strict: bool = False) -> list:
         text = _file().read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
+    except UnicodeDecodeError:
+        return []
     except OSError:
         if strict:
             raise
@@ -58,23 +60,28 @@ def record(kind: str, **data) -> None:
             pass
 def summary(days: int = 7) -> dict:
     since = time.time() - days * 86400
-    ev = [e for e in _load() if e.get("t", 0) > since]
+    all_ev = sorted(_load(), key=lambda e: e.get("t", 0))
+    ev = [e for e in all_ev if e.get("t", 0) > since]
     checks = [e for e in ev if e["k"] == "check"]
     ok = sum(1 for e in checks if e.get("ok"))
     # bypass uptime: sum of start->stop intervals (open interval counts until now)
-    up, started, last = 0.0, None, 0.0
-    for e in sorted(ev, key=lambda e: e["t"]):
-        if e["k"] == "start" and started is not None:  # no "stop" (killed, power cut): ended by the last event
-            up += max(0.0, last - started)
-            started = e["t"]
-        elif e["k"] == "start":
+    # Uptime counts the part of the interval inside the requested window: a bypass running for weeks
+    # has its "start" older than `since`, and summing only events from the window would report 0 hours.
+    intervals: list[tuple[float, float]] = []
+    started, last = None, 0.0
+    for e in all_ev:
+        if e["k"] == "start":
+            if started is not None:  # no "stop" (killed, power cut): ended by the last event
+                intervals.append((started, last))
             started = e["t"]
         elif e["k"] in ("stop", "crash") and started is not None:
-            up += max(0.0, e["t"] - started)
+            intervals.append((started, e["t"]))
             started = None
         last = e["t"]
     if started is not None:
-        up += max(0.0, time.time() - started)
+        intervals.append((started, time.time()))
+    now = time.time()
+    up = sum(max(0.0, min(b, now) - max(a, since)) for a, b in intervals)
     repicks = [e for e in ev if e["k"] == "repick"]
     return {"days": days, "checks": len(checks), "ok_pct": round(100 * ok / len(checks)) if checks else None,
             "repicks": len(repicks), "last_repick": max((e["t"] for e in repicks), default=None),
