@@ -1,7 +1,6 @@
 """User list helpers and ipset update."""
 import ipaddress
 import shutil
-import urllib.request
 
 import requests
 
@@ -19,21 +18,26 @@ def _valid_cidr(line: str) -> bool:
     return True
 def update_ipset(log=print) -> bool:
     try:
-        req = urllib.request.Request(IPSET_URL, headers={"User-Agent": "ZapretAuto"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            declared = getattr(r, "headers", None)
-            size = declared.get("Content-Length") if declared is not None else None
+        # requests берёт корни из certifi: на чистой системе системное хранилище может быть пустым
+        # (в Windows Sandbox urllib падал с CERTIFICATE_VERIFY_FAILED, хотя тот же GitHub открывался).
+        with requests.get(IPSET_URL, timeout=30, headers={"User-Agent": "ZapretAuto"}, stream=True) as r:
+            if r.status_code != 200:
+                raise requests.RequestException(f"HTTP {r.status_code}")
+            declared = r.headers
+            size = declared.get("Content-Length") if declared else None
             if size and size.isdigit() and int(size) > MAX_IPSET_BYTES:
                 log(f"ipset: ответ слишком большой ({int(size)} байт, лимит {MAX_IPSET_BYTES})")
                 return False
-            raw = r.read(MAX_IPSET_BYTES + 1)  # лимит и на случай отсутствия/вранья Content-Length
-    except Exception as e:  # noqa: BLE001
+            raw = bytearray()
+            for chunk in r.iter_content(64 * 1024):
+                raw += chunk
+                if len(raw) > MAX_IPSET_BYTES:  # лимит и на случай отсутствия/вранья Content-Length
+                    log(f"ipset: ответ больше лимита {MAX_IPSET_BYTES} байт")
+                    return False
+    except requests.RequestException as e:
         log(f"ipset: ошибка загрузки: {e}")
         return False
-    if len(raw) > MAX_IPSET_BYTES:
-        log(f"ipset: ответ больше лимита {MAX_IPSET_BYTES} байт")
-        return False
-    text = raw.decode("utf-8", "replace")
+    text = bytes(raw).decode("utf-8", "replace")
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         log("ipset: пустой ответ")

@@ -50,19 +50,22 @@ def test_safe_extract_keeps_normal_files(tmp_path):
     assert (out / "bin" / "winws.exe").read_bytes() == b"MZ"
 
 
-class _FakeResp(io.BytesIO):
+class _FakeResp:
+    def __init__(self, body: bytes):
+        self._body = body
+        self.status_code = 200
+        self.headers = {"Content-Length": str(len(body))}
     def __enter__(self):
         return self
-
     def __exit__(self, *a):
-        self.close()
         return False
+    def iter_content(self, size):
+        for i in range(0, len(self._body), size):
+            yield self._body[i:i + size]
 
 
 def _serve(monkeypatch, text: str):
-    def urlopen(req, timeout=30):
-        return _FakeResp(text.encode("utf-8"))
-    monkeypatch.setattr(lists.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lists.requests, "get", lambda *a, **k: _FakeResp(text.encode("utf-8")))
 
 
 def test_update_ipset_rejects_garbage_and_keeps_the_old_file(tmp_path, monkeypatch):
