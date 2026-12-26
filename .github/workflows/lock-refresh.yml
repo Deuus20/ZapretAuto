@@ -46,6 +46,9 @@ jobs:
         run: |
           set -euo pipefail
           git config core.autocrlf false
+          # actions/checkout на Windows мог положить файлы с CRLF; после смены autocrlf
+          # рабочее дерево выглядит изменённым и checkout ветки PR отказывается работать.
+          git reset --hard HEAD
           if [ -n "${INPUT_PR:-}" ]; then
             prs="$INPUT_PR"
           else
