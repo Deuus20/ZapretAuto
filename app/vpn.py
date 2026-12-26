@@ -5,10 +5,11 @@ import subprocess
 import psutil
 
 from . import paths
+from .diag import system_exe
 
 CREATE_NO_WINDOW = 0x08000000
-VPN_RE = re.compile(r"vpn|wireguard|amnezia|outline|nekoray|hiddify|openvpn|warp|^(wg|tun|tap)\d*$|\b(tun|tap)\b",
-                    re.I)
+VPN_RE = re.compile(r"vpn|wireguard|amnezia|outline|nekoray|hiddify|openvpn|warp|sing[- ]?box|clash|mihomo|"
+                    r"^(meta|wg|tun|tap)\d*$|\b(tun|tap)\b", re.I)
 VPN_PROCS = ("openvpn", "warp-svc", "amnezia", "wireguard", "outline", "nekoray", "hiddify", "sing-box",
              "xray", "v2ray", "clash", "mihomo", "happ", "throne")
 PLACEHOLDER = "203.0.113.113/32"
@@ -19,10 +20,17 @@ def is_vpn_proc(name: str) -> bool:
     if name.removesuffix(".exe") in EXACT_PROCS:
         return True
     return any(k in name for k in VPN_PROCS if k not in EXACT_PROCS)
+def running_vpn_procs() -> list[str]:
+    """Имена запущенных VPN-клиентов (для случая, когда адаптер называется не как VPN)."""
+    try:
+        return sorted({(p.info["name"] or "").lower() for p in psutil.process_iter(["name"])
+                       if is_vpn_proc(p.info["name"] or "")})
+    except psutil.Error:
+        return []
 def _routes() -> list[tuple[str, str, str, str]]:
     """IPv4 routes from `route print -4`: (dest, mask, gateway, interface ip)."""
     try:
-        out = subprocess.run(["route", "print", "-4"], capture_output=True, text=True, timeout=5,
+        out = subprocess.run([system_exe("route.exe"), "print", "-4"], capture_output=True, text=True, timeout=5,
                              creationflags=CREATE_NO_WINDOW).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -39,17 +47,17 @@ def server_ips() -> set[str]:
     for their server) plus remote addresses of known VPN processes."""
     ips = {d for d, mask, gw, _ in _routes()
            if mask == "255.255.255.255" and re.match(r"^\d", gw) and not d.startswith(("127.", "224.", "255."))}
-    try:
-        for c in psutil.net_connections("inet"):
-            if c.raddr and c.pid:
-                try:
-                    name = psutil.Process(c.pid).name().lower()
-                except psutil.Error:
-                    continue
-                if is_vpn_proc(name):
+    if running_vpn_procs():  # без VPN-процесса не перебираем все соединения машины
+        pids: set[int] = set()
+        try:
+            for p in psutil.process_iter(["name", "pid"]):
+                if is_vpn_proc(p.info["name"] or ""):
+                    pids.add(p.pid)
+            for c in psutil.net_connections("inet"):
+                if c.raddr and c.pid in pids:
                     ips.add(c.raddr.ip)
-    except psutil.Error:
-        pass
+        except psutil.Error:
+            pass
     return {i for i in ips if ":" not in i}
 def write_exclude() -> set[str]:
     """data/lists/ipset-exclude-vpn.txt: every profile skips these, so winws never touches VPN tunnels."""
@@ -64,7 +72,7 @@ def write_exclude() -> set[str]:
         pass
     paths.write_list(f, text)
     return ips
-def bind_ip() -> str | None:
+def physical_default_ip() -> str | None:
     """IP of a physical adapter that has its own default route (to test around a full-tunnel VPN)."""
     best = None
     for d, mask, gw, ifip in _routes():
@@ -72,6 +80,10 @@ def bind_ip() -> str | None:
             name = _adapter_of(ifip) or ""
             if not VPN_RE.search(name) and "radmin" not in name.lower():
                 best = best or ifip
+    return best
+def bind_ip() -> str | None:
+    """IP of a physical adapter that has its own default route (to test around a full-tunnel VPN)."""
+    best = physical_default_ip()
     return best if best and not _direct_blocked(best) else None
 def _direct_blocked(ip: str) -> bool:
     """A VPN kill switch (AmneziaVPN, «block traffic outside the tunnel») refuses sockets bound to the physical
@@ -98,12 +110,12 @@ def restart_discord() -> list[str]:
         if n in names and p.info["exe"]:
             exes[n] = p.info["exe"]  # renderer/GPU helpers share the exe
     for n in exes:
-        subprocess.run(["taskkill", "/F", "/T", "/IM", n], capture_output=True, timeout=10,
+        subprocess.run([system_exe("taskkill.exe"), "/F", "/T", "/IM", n], capture_output=True, timeout=10,
                        creationflags=CREATE_NO_WINDOW)
     end = time.time() + 5
     while exes and time.time() < end and any((p.info["name"] or "").lower() in exes
                                              for p in psutil.process_iter(["name"])):
         time.sleep(0.3)
     for exe in exes.values():
-        subprocess.Popen(["explorer.exe", exe], creationflags=CREATE_NO_WINDOW)
+        subprocess.Popen([system_exe("explorer.exe"), exe], creationflags=CREATE_NO_WINDOW)
     return list(exes)

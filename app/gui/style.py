@@ -134,11 +134,14 @@ QPushButton:focus {{ border: 2px solid {C['primary']}; }}
 QPushButton:disabled {{ color: {off_fg}; border-color: {off_bg}; }}
 QPushButton#primary {{ background: {C['primary']}; color: {C['on_primary']}; border: none; }}
 QPushButton#primary:hover {{ background: {primary_hover}; }}
+QPushButton#primary:focus {{ border: 2px solid {C['on_primary']}; padding: 3px 12px; }}
 QPushButton#primary:disabled, QPushButton#tonal:disabled {{ background: {off_bg}; color: {off_fg}; }}
 QPushButton#tonal {{ background: {C['secondary_container']}; color: {C['on_secondary_container']}; border: none; }}
 QPushButton#tonal:hover {{ background: {tonal_hover}; }}
+QPushButton#tonal:focus {{ border: 2px solid {C['primary']}; padding: 3px 12px; }}
 QPushButton#text {{ border: none; padding: 5px 10px; color: {C['primary']}; }}
 QPushButton#text:hover {{ background: {hover}; }}
+QPushButton#text:focus {{ border: 2px solid {C['primary']}; padding: 3px 8px; }}
 
 QComboBox {{ background: transparent; border: 1px solid {C['outline']}; border-radius: 8px; padding: 5px 10px;
             min-height: 20px; }}
@@ -156,6 +159,7 @@ QPlainTextEdit, QTableWidget {{ background: {C['surface_low']}; border: none; bo
                                selection-background-color: {C['primary_container']}; }}
 QPlainTextEdit {{ font-family: "Cascadia Mono", Consolas; font-size: 9pt; }}
 QPlainTextEdit#editor {{ border: 1px solid {C['outline_variant']}; }}
+QPlainTextEdit:focus, QTableWidget:focus {{ border: 2px solid {C['primary']}; padding: 4px; }}
 QTableWidget {{ gridline-color: transparent; }}
 QTableWidget::item {{ padding: 3px 6px; border: none; }}
 QTableWidget::item:selected {{ background: {C['secondary_container']}; color: {C['on_secondary_container']}; }}

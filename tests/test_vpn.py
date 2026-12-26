@@ -10,6 +10,7 @@ def test_vpn_route_parsing(monkeypatch):
     monkeypatch.setattr(vpn, "_routes", lambda: rows)
     monkeypatch.setattr(vpn, "_adapter_of", lambda ip: "Ethernet" if ip == "192.168.1.70" else "AmneziaVPN")
     monkeypatch.setattr(vpn.psutil, "net_connections", lambda kind: [])
+    monkeypatch.setattr(vpn, "running_vpn_procs", lambda: ["AmneziaVPN.exe"])
     assert vpn.server_ips() == {"45.132.253.182"}
     monkeypatch.setattr(vpn, "_direct_blocked", lambda ip: False)
     assert vpn.bind_ip() == "192.168.1.70"
@@ -22,6 +23,14 @@ def test_vpn_route_parsing(monkeypatch):
     monkeypatch.setattr(tester, "vpn_active", lambda: None)
     assert tester.quick_check() == {}  # offline: nothing to check
     assert vpn.VPN_RE.search("AmneziaVPN") and not vpn.VPN_RE.search("Laptop LAN")
+
+
+def test_server_ips_does_not_enumerate_connections_without_vpn_process(monkeypatch):
+    monkeypatch.setattr(vpn, "_routes", lambda: [("45.132.253.182", "255.255.255.255", "192.168.1.1", "192.168.1.70")])
+    monkeypatch.setattr(vpn, "running_vpn_procs", lambda: [])
+    monkeypatch.setattr(vpn.psutil, "net_connections",
+                        lambda kind: (_ for _ in ()).throw(AssertionError("лишний перебор соединений")))
+    assert vpn.server_ips() == {"45.132.253.182"}
 
 def test_vpn_exclude_file(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "LISTS", tmp_path)
@@ -55,7 +64,7 @@ def test_restart_discord_after_vpn(monkeypatch):
     monkeypatch.setattr(vpn.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
     assert vpn.restart_discord() == ["discord.exe"]
     assert killed == ["discord.exe"]
-    assert started == [["explorer.exe", r"C:\D\app-1\Discord.exe"]]  # unelevated, once per build
+    assert started == [[vpn.system_exe("explorer.exe"), r"C:\D\app-1\Discord.exe"]]  # full path, once per build
     killed.clear(), started.clear()
     procs[:] = procs[2:]
     assert vpn.restart_discord() == [] and not started  # Discord wasn't running: don't start it
@@ -80,3 +89,16 @@ def test_vpn_left_out_of_capture(monkeypatch, tmp_path):
 def test_vpn_process_names():
     assert vpn.is_vpn_proc("Throne.exe") and vpn.is_vpn_proc("AmneziaVPN.exe") and vpn.is_vpn_proc("happ.exe")
     assert not vpn.is_vpn_proc("ThroneAndLiberty.exe") and not vpn.is_vpn_proc("whatsapp.exe")
+    assert vpn.VPN_RE.search("sing-box") and vpn.VPN_RE.search("Meta") and vpn.VPN_RE.search("Mihomo")
+
+
+def test_vpn_active_detects_process_and_route_not_only_adapter_name(monkeypatch):
+    monkeypatch.setattr(tester, "egress_adapter", lambda: "Ethernet")
+    monkeypatch.setattr(tester, "egress_ip", lambda: "10.8.0.2")
+    monkeypatch.setattr(vpn, "running_vpn_procs", lambda: ["sing-box.exe"])
+    monkeypatch.setattr(vpn, "physical_default_ip", lambda: "192.168.1.70")
+    assert tester.vpn_active() == "sing-box.exe"  # адаптер обычный, но default route ушёл в туннель
+    monkeypatch.setattr(tester, "egress_ip", lambda: "192.168.1.70")
+    assert tester.vpn_active() is None  # процесс есть, но трафик идёт напрямую
+    monkeypatch.setattr(tester, "egress_adapter", lambda: "sing-box")
+    assert tester.vpn_active() == "sing-box"

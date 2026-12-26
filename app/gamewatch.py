@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import psutil
 
 from . import known_games, paths
+from .diag import system_exe
 from .settings import load_settings, save_settings
 
 PLACEHOLDER = "203.0.113.113/32"
@@ -71,6 +72,7 @@ FAST_INTERVAL = 0.5      # s, idle loop with WinDivert flow capture (new flows w
 PSUTIL_EVERY = 60.0      # s, flow layer sees only new flows: pick up already-open connections
 NAMES_EVERY = 5.0        # s, process scan to notice a game has exited (a full scan every 0.5 s ate ~3% CPU)
 MAX_IPS_PER_GAME = 256
+MAX_PROFILE_DOMAINS = 50
 IP_TTL = 7 * 86400       # s; a server the game has not talked to for a week leaves its list (servers rotate)
 # Valve's Steam Datagram Relay networks (AS32590). SDR games (Wardogs, Deadlock, CS2, Dota 2) ping many relays
 # whose addresses rotate: learned one by one, a new relay went without the bypass until a few relaunches had
@@ -148,6 +150,48 @@ def _is_server_ip(ip: str, port: int, banned: set[str]) -> bool:
     IPv6 сюда не проходит намеренно: движок и списки winws работают с IPv4, и адрес вида 2a00::1 в ipset
     сломал бы стратегию."""
     return public_ipv4(ip) and ip not in banned and port >= 1024
+
+
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
+
+
+def _port_in(spec: str, port: int) -> bool:
+    """Порт в списке вида '1024-1934,1936-65535'."""
+    for part in spec.split(","):
+        lo, _, hi = part.partition("-")
+        if int(lo) <= port <= int(hi or lo):
+            return True
+    return False
+
+
+def clean_profiles(raw) -> dict[str, dict]:
+    """Привести профили игр к безопасному виду: только известные ключи, валидные порты и домены.
+
+    Профиль: {"ports_tcp", "ports_udp", "domains", "web_bypass"}. Пустой список портов значит
+    «как в общих настройках», web_bypass None — «как games_web_bypass»."""
+    from .strategies import valid_ports
+    out: dict[str, dict] = {}
+    if not isinstance(raw, dict):
+        return out
+    for exe, p in raw.items():
+        if not isinstance(exe, str) or not exe or not isinstance(p, dict):
+            continue
+        tcp = str(p.get("ports_tcp") or "").replace(" ", "")
+        udp = str(p.get("ports_udp") or "").replace(" ", "")
+        tcp = tcp if tcp and valid_ports(tcp) else ""
+        udp = udp if udp and valid_ports(udp) else ""
+        domains = [str(d).strip().lower() for d in (p.get("domains") or [])
+                   if isinstance(d, str) and _DOMAIN_RE.match(d.strip().lower())]
+        domains = list(dict.fromkeys(domains))[:MAX_PROFILE_DOMAINS]
+        wb = p.get("web_bypass")
+        if not isinstance(wb, bool):
+            wb = None
+        if tcp or udp or domains or wb is not None:
+            item = {"ports_tcp": tcp, "ports_udp": udp, "domains": domains}
+            if wb is not None:
+                item["web_bypass"] = wb
+            out[exe.lower()] = item
+    return out
 class _Addr(ctypes.Structure):
     """WINDIVERT_ADDRESS (2.2), FLOW view of the 64-byte union."""
     _fields_ = [("Timestamp", ctypes.c_int64), ("Bits", ctypes.c_uint32), ("Reserved2", ctypes.c_uint32),
@@ -241,6 +285,7 @@ class GameWatcher(threading.Thread):
         self._pid_cache: dict[int, tuple[tuple[str | None, str | None], float]] = {}
         self._pool = ThreadPoolExecutor(4, thread_name_prefix="gamewatch")
         self._flush_lock = threading.Lock()
+        self._persist_lock = threading.Lock()  # снимок и запись settings.json: не дать старому снимку затереть новый
         self._last_restart = 0.0
         self._pinging: set[str] = set()
         self._ping: dict[str, float | None] = {}
@@ -248,6 +293,9 @@ class GameWatcher(threading.Thread):
         self._measuring: set[str] = set()
         self._checked: dict = {}
         self._db_games: dict[str, set[str]] = {}  # shared base (games-db.json): servers others have seen
+        self._profiles: dict[str, dict] = clean_profiles(load_settings().get("games_profiles"))
+        self._profile_ips: dict[str, set[str]] = {}  # resolved domains of per-game profiles
+        self._game_web: dict[str, set[str]] = {}  # exe -> its web/login /24s (per-game exclusion)
         self.rollback_delay = 15.0
         self.measure = tcp_latency
         st = load_settings()
@@ -272,6 +320,10 @@ class GameWatcher(threading.Thread):
                    or any(valve_sdr(ip) for ip in known_games.GAME_IPS.get(exe, ())))
             ips = {ip for ip in ips if not valve_sdr(ip) and not cdn(ip)}  # SDR: whole nets; CDN: never
             seen = g.get("seen") or {}
+            web = {n for n in (g.get("web") or []) if isinstance(n, str) and n.endswith(".0/24")
+                   and public_ipv4(n[:-3])}
+            if web:
+                self._game_web[exe] = web
             self._games[exe] = {"path": g.get("path", ""), "ips": ips, "sdr": sdr, "active": False, "ping_ms": None,
                                 "manual": bool(g.get("manual")),
                                 "seen": {ip: float(seen.get(ip, now)) for ip in ips}}  # older lists: from now
@@ -327,12 +379,61 @@ class GameWatcher(threading.Thread):
             else:
                 self._excluded.discard(exe.lower())
         self._refresh()
+    def set_profiles(self, profiles: dict) -> None:
+        """Применить профили игр (после правки в окне): порты/сайты и домены начинают работать сразу."""
+        self._profiles = clean_profiles(profiles)
+        if self._profiles:
+            threading.Thread(target=self._resolve_profile_domains, daemon=True,
+                             name="GameWatchProfiles").start()
+        self._refresh()
+    def _port_allowed(self, exe: str, port: int, proto: int) -> bool:
+        """Порт входит в профиль игры? Без списка портов ограничения нет."""
+        p = self._profiles.get(exe.lower())
+        if not p:
+            return True
+        spec = p.get("ports_udp" if proto == 17 else "ports_tcp") or ""
+        return not spec or _port_in(spec, port)
+    def _resolve_profile_domains(self) -> None:
+        """Разрешить домены профилей в IP и добавить их серверам игры. Сеть может быть недоступна:
+        тогда просто ничего не меняем, остальные серверы продолжат собираться из трафика."""
+        if not self._profiles:
+            self._profile_ips = {}
+            return
+        found: dict[str, set[str]] = {}
+        for exe, p in self._profiles.items():
+            for domain in p.get("domains") or ():
+                try:
+                    infos = socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)
+                except OSError:
+                    continue
+                for info in infos:
+                    ip = str(info[4][0])
+                    if public_ipv4(ip):
+                        found.setdefault(exe, set()).add(ip)
+        with self._lock:
+            self._profile_ips = found
+            now = time.time()
+            changed = False
+            for exe, ips in found.items():
+                g = self._games.get(exe)
+                if g is None:
+                    continue
+                for ip in sorted(ips):
+                    if self._add_ip(g, ip, now):
+                        changed = True
+            if changed:
+                if not self._pending_since:
+                    self._pending_since = now
+                self._dirty = True
     def _refresh(self) -> None:
         """Rewrite both lists now: a toggle must take effect without waiting for new traffic."""
         try:
             self._flush()
         except OSError as e:  # a locked list: the run loop retries; the settings stay as chosen
             self.log(f"gamewatch: списки не обновлены: {e}")
+            if not self._pending_since:
+                self._pending_since = time.time()
+            self._wake.set()
     @staticmethod
     def _add_ip(g: dict, ip: str, now: float) -> bool:
         """Remember a game server (caller holds the lock); True if the ipset must change. A full list drops the
@@ -379,7 +480,7 @@ class GameWatcher(threading.Thread):
             g["ips"].clear()
             g.get("seen", {}).clear()
         self._persist_settings()
-        self._flush()
+        self._refresh()
     def _measure_base(self, ip: str, port: int, exe: str) -> None:
         try:
             ms = self.measure(ip, port)
@@ -507,7 +608,7 @@ class GameWatcher(threading.Thread):
     def _ping_ip(self, ip: str) -> None:
         ms = None
         try:
-            out = subprocess.run(["ping", "-n", "2", "-w", "800", ip], capture_output=True, timeout=10,
+            out = subprocess.run([system_exe("ping.exe"), "-n", "2", "-w", "800", ip], capture_output=True, timeout=10,
                                  creationflags=CREATE_NO_WINDOW).stdout.decode("cp866", "ignore")
             last = [ln for ln in out.splitlines() if "=" in ln]
             m = re.search(r"(\d+)\D{0,4}$", last[-1].strip()) if last else None
@@ -553,23 +654,34 @@ class GameWatcher(threading.Thread):
                 exe, path = self._proc(pid)
                 if exe in self._games and classify(path, settings):
                     seen_active.add(exe)  # a game logging in talks only 443: it runs (grace, no updates)
-                if (exe and net not in self._web_nets and len(self._web_nets) < MAX_WEB_NETS
-                        and web_client(path, settings)):
-                    with self._lock:
+                with self._lock:
+                    # Свои сайты игры запоминаем по exe: их можно исключить для одной игры (или
+                    # автоматически, когда игра выведена из обхода), не трогая остальные.
+                    if exe and (exe in self._games or web_client(path, settings)):
+                        own = self._game_web.setdefault(exe, set())
+                        if net not in own:
+                            own.add(net)
+                            new_web = True
+                    if (net not in self._web_nets and len(self._web_nets) < MAX_WEB_NETS
+                            and exe and web_client(path, settings)):
                         self._web_nets.add(net)
-                    new_web = True
+                        new_web = True
                 continue
             if not _is_server_ip(ip, port, banned):
                 continue
             exe, path = self._proc(pid)
             if not exe or not (classify(path, settings) or self._udp_game(exe, path, ip, port, proto, settings)):
                 continue
+            if not self._port_allowed(exe, port, proto):
+                continue  # у игры свой список портов: остальные её соединения не считаем серверами
             seen_active.add(exe)
             now = time.time()
             with self._lock:
                 if exe not in self._games:  # first sight of a known game: its servers are known already
                     g = self._games[exe] = {"path": path, "ips": set(), "seen": {}, "active": True, "ping_ms": None}
                     for sip in list(self._seed(exe))[:MAX_IPS_PER_GAME]:
+                        self._add_ip(g, sip, now)
+                    for sip in sorted(self._profile_ips.get(exe, ())):
                         self._add_ip(g, sip, now)
                     new_ip = new_ip or bool(g["ips"] or g.get("sdr"))
                 g = self._games[exe]
@@ -620,13 +732,20 @@ class GameWatcher(threading.Thread):
         self._names = (time.time(), names)
         return names
     def _persist_settings(self) -> None:
-        with self._lock:
-            data = {k: {"path": v["path"], "ips": sorted(v["ips"]),
-                        "seen": {ip: int(v.get("seen", {}).get(ip, 0)) for ip in v["ips"]},
-                        **({"sdr": True} if v.get("sdr") else {}),
-                        **({"manual": True} if v.get("manual") else {})} for k, v in self._games.items()}
-            web = sorted(self._web_nets)
-        save_settings(games=data, games_web=web)
+        with self._persist_lock:
+            with self._lock:
+                data = {k: {"path": v["path"], "ips": sorted(v["ips"]),
+                            "seen": {ip: int(v.get("seen", {}).get(ip, 0)) for ip in v["ips"]},
+                            **({"sdr": True} if v.get("sdr") else {}),
+                            **({"manual": True} if v.get("manual") else {}),
+                            **({"web": sorted(self._game_web.get(k, ()))} if self._game_web.get(k) else {})}
+                        for k, v in self._games.items()}
+                web = sorted(self._web_nets)
+            try:
+                save_settings(games=data, games_web=web)
+            except OSError as e:
+                self._dirty = True  # settings.json занят: run loop повторит, данные не теряем
+                self.log(f"gamewatch: настройки не сохранены: {e}")
     def _render_web(self) -> str:
         """ipset-exclude-games.txt: what the ipset profiles must not touch. Login/web nets of games are
         desynced by default (games_web_bypass): without it the «16 KB» block stalls the very servers that
@@ -635,11 +754,21 @@ class GameWatcher(threading.Thread):
         put out of the bypass (or of every game when capture is off) go here too, so the ipset-all ranges leave
         them alone."""
         with self._lock:
-            nets = [] if load_settings().get("games_web_bypass", True) else list(self._web_nets)
+            global_web = bool(load_settings().get("games_web_bypass", True))
+            nets = set() if global_web else set(self._web_nets)
             extra: set[str] = set()
             for exe, g in self._games.items():
+                own = self._game_web.get(exe, set())
+                web_bypass = (self._profiles.get(exe) or {}).get("web_bypass")
                 if not self._capture or exe in self._excluded:
                     extra |= {ip for ip in g["ips"] if not dns_resolver(ip)}
+                    # игра вне обхода: её сайты и вход тоже не десинхронизируем, иначе логин/картинки
+                    # ломаются, хотя серверы игры обход не трогает
+                    nets |= own
+                elif web_bypass is False:  # профиль игры: «не трогать сайты этой игры»
+                    nets |= own
+                elif web_bypass is True and not global_web:  # профиль: обходить сайты именно этой игры
+                    nets -= own
         return "\n".join(sorted(set(nets) | extra, key=_sort_key) or [PLACEHOLDER]) + "\n"
     @staticmethod
     def _write(name: str, text: str) -> None:
@@ -693,7 +822,7 @@ class GameWatcher(threading.Thread):
     def refresh_lists(self) -> None:
         """Пересчитать списки сразу, не дожидаясь тика: настройка «Обход сайтов игр» меняет
         ipset-exclude-games.txt, а winws перечитывает его сам."""
-        self._flush()
+        self._refresh()
     def _resolve_known(self) -> None:
         nets = set()
         for host in KNOWN_WEB_HOSTS:
@@ -702,6 +831,7 @@ class GameWatcher(threading.Thread):
                     nets.add(str(res[4][0]).rsplit(".", 1)[0] + ".0/24")
             except OSError:
                 pass
+        self._resolve_profile_domains()
         # one try at start missed the base for weeks: at boot the network (or winws starting) may not be up yet
         for attempt in range(4):
             fetched, db = self._load_shared_db()
@@ -740,12 +870,15 @@ class GameWatcher(threading.Thread):
                 cache.write_text(json.dumps(db), encoding="utf-8")
         else:
             try:
-                db = json.loads(cache.read_text(encoding="utf-8"))
+                db = sharedb.clean_games_db(json.loads(cache.read_text(encoding="utf-8")))
             except (OSError, ValueError):
                 return fetched, {}
+            if db is None:
+                return fetched, {}
+        db = sharedb.clean_games_db(db) or {"games": {}, "web": []}
         games = {exe: [ip for ip in ips if public_ipv4(ip)][:MAX_IPS_PER_GAME]
-                 for exe, ips in (db.get("games") or {}).items() if isinstance(ips, list)}
-        web = [n for n in (db.get("web") or []) if isinstance(n, str) and n.endswith(".0/24") and public_ipv4(n[:-3])]
+                 for exe, ips in db["games"].items()}
+        web = [n for n in db["web"] if n.endswith(".0/24") and public_ipv4(n[:-3])]
         return fetched, {"games": games, "web": web[:MAX_WEB_NETS]}
     def run(self) -> None:
         self._pending_since = time.time()  # write ipset-exclude-games.txt with the known nets right away

@@ -50,19 +50,22 @@ def test_safe_extract_keeps_normal_files(tmp_path):
     assert (out / "bin" / "winws.exe").read_bytes() == b"MZ"
 
 
-class _FakeResp(io.BytesIO):
+class _FakeResp:
+    def __init__(self, body: bytes):
+        self._body = body
+        self.status_code = 200
+        self.headers = {"Content-Length": str(len(body))}
     def __enter__(self):
         return self
-
     def __exit__(self, *a):
-        self.close()
         return False
+    def iter_content(self, size):
+        for i in range(0, len(self._body), size):
+            yield self._body[i:i + size]
 
 
 def _serve(monkeypatch, text: str):
-    def urlopen(req, timeout=30):
-        return _FakeResp(text.encode("utf-8"))
-    monkeypatch.setattr(lists.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lists.requests, "get", lambda *a, **k: _FakeResp(text.encode("utf-8")))
 
 
 def test_update_ipset_rejects_garbage_and_keeps_the_old_file(tmp_path, monkeypatch):
@@ -89,6 +92,16 @@ def test_update_ipset_accepts_ipv6_and_marks_the_file_custom(tmp_path, monkeypat
     assert lists.update_ipset(lambda m: None) is True
     assert (tmp_path / "ipset-all.txt.custom").exists()  # sync_lists не вернёт файл к копии vendor
     assert "2a00:1450:4001::/48" in (tmp_path / "ipset-all.txt").read_text(encoding="utf-8")
+
+
+def test_update_ipset_refuses_oversized_response(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "LISTS", tmp_path)
+    _serve(monkeypatch, "10.1.0.0/16\n" * 4)
+    monkeypatch.setattr(lists, "MAX_IPSET_BYTES", 32)
+    logs = []
+    assert lists.update_ipset(logs.append) is False
+    assert any("лимит" in m or "больше" in m for m in logs)
+    assert not (tmp_path / "ipset-all.txt").exists()
 
 
 def test_ipv6_is_not_taken_for_a_game_server():

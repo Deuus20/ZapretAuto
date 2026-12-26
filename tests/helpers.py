@@ -1,7 +1,6 @@
 """Общие помощники тестов: окно, временные подписи, разбор баз."""
 import base64
 import importlib.util
-import json
 import os
 import time
 from pathlib import Path
@@ -12,16 +11,6 @@ from app import paths, settings
 
 ROOT = Path(__file__).resolve().parent.parent
 
-def _merge_mod():
-    spec = importlib.util.spec_from_file_location("merge_report", ROOT / "scripts" / "merge_report.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
-def _body(**over):
-    r = {"asn": "AS25513", "isp": "MGTS", "zapret": "1.10.3", "app": "1.0.8",
-         "choice": {"base": "ALT12", "picks": {"tcp:443:list-google": "FAKE TLS AUTO ALT", "udp:other": "ALT3"}},
-         "score": 23, "total": 28} | over
-    return "text\n```json\n" + json.dumps(r) + "\n```\n"
 def _fake_pick_env(monkeypatch, tmp_path, baseline_ok, vpn=None, bind=None):
     from app import tester
     from app import vpn as vpnmod
@@ -30,16 +19,14 @@ def _fake_pick_env(monkeypatch, tmp_path, baseline_ok, vpn=None, bind=None):
     (tmp_path / "lists").mkdir(exist_ok=True)
     settings._cache = None
     targets = [tester.Target(f"T{i}", f"https://t{i}.example") for i in range(10)]
-    monkeypatch.setattr(tester, "load_targets", lambda: targets)
+    monkeypatch.setattr(tester, "load_targets", lambda *a, **k: targets)
     monkeypatch.setattr(tester, "probe_all",
                         lambda ts: {t.key: (0.1 if i < baseline_ok else None) for i, t in enumerate(ts)})
     monkeypatch.setattr(tester, "vpn_active", lambda: vpn)
     monkeypatch.setattr(vpnmod, "bind_ip", lambda: bind)
-    monkeypatch.setattr(paths, "sync_lists", lambda: None)
+    monkeypatch.setattr(paths, "sync_lists", lambda *a, **k: None)
     from app import diag
     monkeypatch.setattr(diag, "dns_poisoned", lambda: [])  # keep tests offline
-    from app import sharedb
-    monkeypatch.setattr(sharedb, "isp", lambda: ("AS100", "Home ISP"))
     return tester
 def _games_mod():
     spec = importlib.util.spec_from_file_location("merge_games", ROOT / "scripts" / "merge_games.py")

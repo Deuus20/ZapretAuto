@@ -36,6 +36,27 @@ def _lock_down(d: Path) -> bool:
     except OSError:
         return False
     return _data_dir_safe(d)
+
+
+def ensure_data_locked(d: Path) -> bool:
+    """Portable copy: keep data, lists, presets and settings.json admin-only.
+
+    Это защита от других учётных записей на общем ПК, а не от процессов того же пользователя:
+    владелец папки может вернуть себе права. От подсунутого пресета защищает не этот ACL, а проверка
+    аргументов в strategies.check_untrusted (пресеты проверяются при каждом запуске)."""
+    if not PORTABLE:
+        return False
+    ok = _lock_down(d)
+    for name in ("lists", "presets"):
+        p = d / name
+        if p.is_dir():  # созданные раньше с явными правами: меняем DACL и у них
+            ok = _lock_down(p) and ok
+    cfg = d / "settings.json"
+    if cfg.is_file():
+        ok = _lock_down(cfg) and ok
+    return ok
+
+
 _OWNERS = ("S-1-5-32-544", "S-1-5-18")  # BUILTIN\Administrators, NT AUTHORITY\SYSTEM
 _USERS_SID = "S-1-5-32-545"              # BUILTIN\Users: чтение и запуск, без записи
 _READ_MASK = 0x001200A9                  # FILE_GENERIC_READ|FILE_GENERIC_EXECUTE
@@ -211,14 +232,38 @@ def _pick_data() -> Path:
         t = d / ".w"
         t.write_text("1")
         t.unlink()
+        DATA_LOCKED = ensure_data_locked(d)  # портативная копия: data не должна быть доступна на запись другим
         return d
     except OSError:
         pass
     base = Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData") / "ZapretAuto"
-    base.mkdir(parents=True, exist_ok=True)
     d = base / "data"
-    d.mkdir(parents=True, exist_ok=True)
-    DATA_LOCKED = _lock_down(base) and _lock_down(d) and not _suspicious(d)
+    locked = False
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        locked = _lock_down(base) and not _suspicious(base)
+        if locked:
+            d.mkdir(parents=True, exist_ok=True)
+            locked = _lock_down(d) and not _suspicious(d)
+    except OSError:
+        locked = False
+    if locked:
+        DATA_LOCKED = True
+        return d
+    # ProgramData по умолчанию может создать и изменить любой пользователь, а приложение работает от
+    # администратора. Если ACL не закрепился, настройки, списки и пресеты в таком каталоге - чужие данные;
+    # берём папку в профиле пользователя, закрытую от других учётных записей самой Windows. Портативная
+    # копия сюда не попадает: она уже вернулась выше со своим data рядом с exe.
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise RuntimeError("не удалось подготовить защищённый каталог данных: ProgramData не закреплён за "
+                           "администраторами, а LOCALAPPDATA не задан")
+    d = Path(local) / "ZapretAuto" / "data"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"не удалось создать каталог данных {d}: {e}") from e
+    DATA_LOCKED = False
     return d
 DATA = _pick_data()
 LISTS = DATA / "lists"  # runtime lists dir passed to winws (upstream lists + user/game lists)
@@ -238,15 +283,38 @@ USER_LISTS = {
 # (Shift+Tab overlay and friends would not open with the bypass on).
 VALVE_NETS = ("103.10.124.0/23", "103.28.54.0/23", "146.66.152.0/21", "155.133.224.0/19", "162.254.192.0/21",
               "185.25.180.0/22", "205.196.6.0/24")
-def sync_lists() -> None:
-    """Copy upstream lists into data/lists, keeping user-owned files."""
+def sync_lists(src: Path | None = None) -> None:
+    """Copy upstream lists into data/lists, keeping user-owned files. src: vendor or a 2.x engine lists dir."""
+    vendor_lists = VENDOR / "lists"
+    src = src or vendor_lists
     LISTS.mkdir(parents=True, exist_ok=True)
     PRESETS.mkdir(parents=True, exist_ok=True)
-    for f in (VENDOR / "lists").iterdir():
-        if f.is_file() and f.name not in USER_LISTS:
-            if f.name == "ipset-all.txt" and (LISTS / "ipset-all.txt.custom").exists():
+    for f in src.iterdir():
+        if not f.is_file() or f.name in USER_LISTS:
+            continue
+        source, name = f, f.name
+        if f.name == "ipset-all.txt":
+            if (LISTS / "ipset-all.txt.custom").exists():
                 continue
-            shutil.copy2(f, LISTS / f.name)
+            dst = LISTS / "ipset-all.txt"
+            # 1.10.4 и 2.0.0 кладут в комплект 18-байтную заглушку, а настоящий список - в .backup:
+            # не заменять им полный список (у 1.10.4 src == vendor_lists, поэтому проверка без исключения)
+            if f.stat().st_size < 4096:
+                backup = src / "ipset-all.txt.backup"
+                if backup.is_file() and backup.stat().st_size > f.stat().st_size:
+                    source = backup
+                elif dst.exists() and dst.stat().st_size > f.stat().st_size:
+                    continue
+        dst = LISTS / name
+        try:
+            s, d = source.stat(), dst.stat()
+        except OSError:
+            shutil.copy2(source, dst)
+        else:
+            # copy2 переносит mtime источника: совпали размер и время - файл уже тот же.
+            # Иначе каждый запуск стратегии в подборе заново копировал бы весь ipset.
+            if s.st_size != d.st_size or s.st_mtime_ns != d.st_mtime_ns:
+                shutil.copy2(source, dst)
     for name, default in USER_LISTS.items():
         p = LISTS / name
         if not p.exists():

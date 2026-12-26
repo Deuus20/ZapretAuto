@@ -1,8 +1,6 @@
 """User list helpers and ipset update."""
 import ipaddress
-import re
 import shutil
-import urllib.request
 
 import requests
 
@@ -10,6 +8,7 @@ from . import paths
 
 IPSET_URL = ("https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/"
              ".service/ipset-service.txt")
+MAX_IPSET_BYTES = 4 * 1024 * 1024  # список сетей: ~1 МБ у Flowseal; всё, что сильно больше, - не он
 def _valid_cidr(line: str) -> bool:
     """Настоящий адрес/подсеть, а не похожая на адрес строка: winws не должен получить 999.999.999.999."""
     try:
@@ -19,12 +18,26 @@ def _valid_cidr(line: str) -> bool:
     return True
 def update_ipset(log=print) -> bool:
     try:
-        req = urllib.request.Request(IPSET_URL, headers={"User-Agent": "ZapretAuto"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            text = r.read().decode("utf-8", "replace")
-    except Exception as e:  # noqa: BLE001
+        # requests берёт корни из certifi: на чистой системе системное хранилище может быть пустым
+        # (в Windows Sandbox urllib падал с CERTIFICATE_VERIFY_FAILED, хотя тот же GitHub открывался).
+        with requests.get(IPSET_URL, timeout=30, headers={"User-Agent": "ZapretAuto"}, stream=True) as r:
+            if r.status_code != 200:
+                raise requests.RequestException(f"HTTP {r.status_code}")
+            declared = r.headers
+            size = declared.get("Content-Length") if declared else None
+            if size and size.isdigit() and int(size) > MAX_IPSET_BYTES:
+                log(f"ipset: ответ слишком большой ({int(size)} байт, лимит {MAX_IPSET_BYTES})")
+                return False
+            raw = bytearray()
+            for chunk in r.iter_content(64 * 1024):
+                raw += chunk
+                if len(raw) > MAX_IPSET_BYTES:  # лимит и на случай отсутствия/вранья Content-Length
+                    log(f"ipset: ответ больше лимита {MAX_IPSET_BYTES} байт")
+                    return False
+    except requests.RequestException as e:
         log(f"ipset: ошибка загрузки: {e}")
         return False
+    text = bytes(raw).decode("utf-8", "replace")
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         log("ipset: пустой ответ")
@@ -72,6 +85,7 @@ def user_list_paths() -> dict:
         "games_manual": paths.DATA / "games_manual.txt",
     }
 TELEGRAM_CIDR_URL = "https://core.telegram.org/resources/cidr.txt"
+MAX_TELEGRAM_BYTES = 512 * 1024
 # fallback: Telegram's published IPv4 ranges (core.telegram.org itself is often unreachable)
 TELEGRAM_CIDRS = [
     "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22",
@@ -86,9 +100,19 @@ def set_telegram(on: bool, log=print) -> None:
         return
     cidrs = TELEGRAM_CIDRS
     try:
-        r = requests.get(TELEGRAM_CIDR_URL, timeout=8)
-        got = [ln.strip() for ln in r.text.splitlines() if re.match(r"^\d+\.\d+\.\d+\.\d+/\d+$", ln.strip())]
-        if r.ok and len(got) >= 5:
+        with requests.get(TELEGRAM_CIDR_URL, timeout=8, stream=True) as r:
+            if r.status_code != 200:
+                raise requests.RequestException(f"HTTP {r.status_code}")
+            size = (r.headers.get("Content-Length") or "")
+            if size.isdigit() and int(size) > MAX_TELEGRAM_BYTES:
+                raise requests.RequestException("ответ слишком большой")
+            raw = bytearray()
+            for chunk in r.iter_content(64 * 1024):
+                raw += chunk
+                if len(raw) > MAX_TELEGRAM_BYTES:
+                    raise requests.RequestException("ответ слишком большой")
+        got = [ln.strip() for ln in raw.decode("utf-8", "replace").splitlines() if _valid_cidr(ln.strip())]
+        if len(got) >= 5:
             cidrs = got
     except requests.RequestException:
         pass

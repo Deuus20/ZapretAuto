@@ -9,6 +9,7 @@
 """
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -42,6 +43,7 @@ LOGS = (
 )
 # диагностика: две находки с кнопкой «Исправить» и три спокойных строки — как в руководстве
 DIAG = (
+    {"label": "Движок", "level": "ok", "detail": "Flowseal 1.10.4, версия 1.10.4"},
     {"label": "DNS и DoH", "level": "warn", "fix": "dns_repair",
      "detail": "провайдер подменяет адреса: youtube.com — обход не поможет без защищённого DNS. «Исправить» "
                "включит его в Chrome, Edge и Яндекс.Браузере"},
@@ -94,14 +96,16 @@ def _stats() -> list[dict]:
     return sorted(events, key=lambda e: e["t"])
 
 
-def _prepare_data() -> None:
-    """Демонстрационные настройки, статистика и журнал во временной папке."""
+def _prepare_data() -> Path:
+    """Демонстрационные настройки, статистика и журнал во временной папке; вернуть её для уборки в main."""
     tmp = Path(tempfile.mkdtemp(prefix="zapretauto-docs-"))
     (tmp / "lists").mkdir()
     (tmp / "presets").mkdir()
     paths.DATA, paths.LISTS, paths.PRESETS = tmp, tmp / "lists", tmp / "presets"
     settings._cache = None
     settings.save_settings(
+        engine="zapret1",
+        engine_choice_made=True,
         strategy={"base": "ALT8", "picks": {}},
         auto_choice={"base": "ALT9", "picks": {}},  # подбор остановился на ALT9, стратегию выбрали вручную
         game_watch=True,
@@ -110,6 +114,7 @@ def _prepare_data() -> None:
         ipset_updated=time.time(),
     )
     (tmp / "stats.json").write_text(json.dumps(_stats()), encoding="utf-8")
+    return tmp
 
 
 def _activate(page: QWidget) -> None:
@@ -140,79 +145,82 @@ def _save(window: QWidget, name: str) -> None:
 
 
 def main() -> int:
-    _prepare_data()
-    app = QApplication.instance() or QApplication([])
-    from app.gui.window import MainWindow
+    tmp = _prepare_data()
+    try:
+        app = QApplication.instance() or QApplication([])
+        from app.gui.window import MainWindow
 
-    window = MainWindow()
-    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)  # настоящий рендер, окно не мелькает
-    window.resize(*SHOT)
-    window.show()
-    app.processEvents()
-    window._timer.stop()  # снимки не должны ждать фоновых проверок и обновлений
-    window.runner = _Runner(True)
-    window.watcher = _Watcher()
+        window = MainWindow()
+        window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)  # настоящий рендер, окно не мелькает
+        window.resize(*SHOT)
+        window.show()
+        app.processEvents()
+        window._timer.stop()  # снимки не должны ждать фоновых проверок и обновлений
+        window.runner = _Runner(True)
+        window.watcher = _Watcher()
 
-    # главная: обход включён, все сервисы работают, две игры найдены
-    window.refresh()
-    window.set_chips({"Discord": True, "YouTube": True, "Голос Discord": True})
-    window.fill_games()
-    for line in LOGS:
-        window.log(line)
-    window.tabs.setCurrentIndex(0)
-    _settle(window, window.tabs.widget(0), window.lbl_recent)
-    _save(window, "main-on")
+        # главная: обход включён, все сервисы работают, две игры найдены
+        window.refresh()
+        window.set_chips({"Discord": True, "YouTube": True, "Голос Discord": True})
+        window.fill_games()
+        for line in LOGS:
+            window.log(line)
+        window.tabs.setCurrentIndex(0)
+        _settle(window, window.tabs.widget(0), window.lbl_recent)
+        _save(window, "main-on")
 
-    # подбор стратегии: идёт проверка, часть сервисов ещё не открывается
-    window.busy, window.busy_text = True, "Подбираю стратегию…"
-    window._cancellable = True
-    window.refresh()
-    window.substatus.setText("Проверено стратегий: 7 из 21, осталось около 2 мин")
-    window.set_chips({"Discord": True, "YouTube": True, "Голос Discord": False})
-    window.progress.setRange(0, 25)
-    window.progress.setValue(7)
-    app.processEvents()
-    _save(window, "autopick")
+        # подбор стратегии: идёт проверка, часть сервисов ещё не открывается
+        window.busy, window.busy_text = True, "Подбираю стратегию…"
+        window._cancellable = True
+        window.refresh()
+        window.substatus.setText("Проверено стратегий: 7 из 21, осталось около 2 мин")
+        window.set_chips({"Discord": True, "YouTube": True, "Голос Discord": False})
+        window.progress.setRange(0, 25)
+        window.progress.setValue(7)
+        app.processEvents()
+        _save(window, "autopick")
 
-    window.busy, window.busy_text, window._cancellable = False, "", False
-    window.refresh()
-    app.processEvents()
+        window.busy, window.busy_text, window._cancellable = False, "", False
+        window.refresh()
+        app.processEvents()
 
-    # игры: таблица с двумя найденными играми, строка играющей выбрана
-    window.tabs.setCurrentIndex(1)
-    window.fill_games()
-    app.processEvents()
-    window.table.selectRow(0)
-    app.processEvents()
-    _save(window, "games")
+        # игры: таблица с двумя найденными играми, строка играющей выбрана
+        window.tabs.setCurrentIndex(1)
+        window.fill_games()
+        app.processEvents()
+        window.table.selectRow(0)
+        app.processEvents()
+        _save(window, "games")
 
-    # настройки: основное и дополнительно, сверху страницы
-    window.tabs.setCurrentIndex(3)
-    window.set_advanced(True, save=False)
-    _activate(window.tabs.widget(3))
-    app.processEvents()
-    _save(window, "settings")
+        # настройки: основное и дополнительно, сверху страницы
+        window.tabs.setCurrentIndex(3)
+        window.set_advanced(True, save=False)
+        _activate(window.tabs.widget(3))
+        app.processEvents()
+        _save(window, "settings")
 
-    # диагностика: две находки с «Исправить» и спокойные проверки
-    window.tabs.setCurrentIndex(4)
-    window.on_diag_done([dict(r) for r in DIAG])
-    _activate(window.tabs.widget(4))
-    app.processEvents()
-    _save(window, "diagnostics")
+        # диагностика: две находки с «Исправить» и спокойные проверки
+        window.tabs.setCurrentIndex(4)
+        window.on_diag_done([dict(r) for r in DIAG])
+        _activate(window.tabs.widget(4))
+        app.processEvents()
+        _save(window, "diagnostics")
 
-    # журнал: статистика за неделю и записи
-    window.tabs.setCurrentIndex(5)
-    window.fill_stats()
-    _settle(window, window.tabs.widget(5), window.lbl_stats)
-    _save(window, "log")
+        # журнал: статистика за неделю и записи
+        window.tabs.setCurrentIndex(5)
+        window.fill_stats()
+        _settle(window, window.tabs.widget(5), window.lbl_stats)
+        _save(window, "log")
 
-    window.tray.hide()
-    window._timer.stop()
-    window.close()
-    window.deleteLater()
-    app.processEvents()
-    print("готово:", OUT)
-    return 0
+        window.tray.hide()
+        window._timer.stop()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+        print("готово:", OUT)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)  # демонстрационные данные не должны оставаться в %TEMP%
 
 
 if __name__ == "__main__":

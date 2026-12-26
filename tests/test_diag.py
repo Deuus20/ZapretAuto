@@ -1,4 +1,5 @@
 """Диагностика, hosts, WinDivert, каталог данных."""
+from pathlib import Path
 
 import pytest
 
@@ -63,7 +64,9 @@ def test_diag_enables_disabled_windivert_service(monkeypatch):
     monkeypatch.setattr(diag, "_run", run)
     retry, text = diag.repair_windivert()
     assert retry and "запущена" in text
-    assert calls == [["sc", "config", "WinDivert", "start=", "demand"], ["sc", "start", "WinDivert"]]
+    assert [[Path(c[0]).name] + c[1:] for c in calls] == [
+        ["sc.exe", "config", "WinDivert", "start=", "demand"], ["sc.exe", "start", "WinDivert"]]
+    assert all(c[0] == diag.system_exe("sc.exe") for c in calls)  # full path, not a PATH lookup
 
 def test_diag_windivert_repair_asks_for_reboot(monkeypatch):
     """Служба помечена на удаление: пробуем добить, но Windows чаще заканчивает только при загрузке."""
@@ -106,7 +109,7 @@ def test_diag_removes_windivert_service_with_old_driver_path(monkeypatch):
         return (2, "не удается найти файл") if args[1] == "start" else (0, "")
     monkeypatch.setattr(diag, "_run", run)
     retry, text = diag.repair_windivert()
-    assert retry and "удалена" in text and ["sc", "delete", "WinDivert"] in calls
+    assert retry and "удалена" in text and [diag.system_exe("sc.exe"), "delete", "WinDivert"] in calls
 
 def test_diag_repair_waits_for_the_running_bypass(monkeypatch):
     """Драйвер держит winws: удаление только пометит службу на удаление и сломает запуск до перезагрузки."""
@@ -327,11 +330,69 @@ def test_flowseal_hosts_only_known_sites(monkeypatch):
     from app import diag
     good = "".join(f"1.2.3.{i} gateway{i}.discord.com\n" for i in range(10))
     text = good + "6.6.6.6 sberbank.ru\n6.6.6.6 evildiscord.com\n6.6.6.6 discord.com.evil.net\n"
-    monkeypatch.setattr(requests, "get", lambda *a, **k: type("R", (), {"text": text})())
+    class R:
+        status_code = 200
+        headers = {}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_content(self, size):
+            yield text.encode("utf-8")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: R())
     hosts = [h for _, h in diag.flowseal_hosts()]
     assert len(hosts) == 10 and all(h.endswith(".discord.com") for h in hosts)
+
+
+def test_flowseal_hosts_refuses_oversized_response(monkeypatch):
+    import requests
+
+    from app import diag
+    class R:
+        status_code = 200
+        headers = {}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_content(self, size):
+            yield b"1.2.3.4 discord.com\n" * 10
+    monkeypatch.setattr(requests, "get", lambda *a, **k: R())
+    monkeypatch.setattr(diag, "MAX_HOSTS_BYTES", 32)
+    with pytest.raises(ValueError, match="больше лимита"):
+        diag.flowseal_hosts()
 
 def test_hosts_block_without_end_keeps_user_lines():
     from app import diag
     lines = ["127.0.0.1 a", diag.HOSTS_BEGIN, "1.1.1.1 ours", "10.0.0.1 mine"]
     assert diag._strip_block(lines) == ["127.0.0.1 a", "1.1.1.1 ours", "10.0.0.1 mine"]
+
+
+def test_system_utilities_use_full_paths_and_powershell_gets_clean_module_path(monkeypatch):
+    """A user-writable PATH/PSModulePath must not be able to replace sc/powershell or plant a PowerShell module."""
+    import os
+    from types import SimpleNamespace
+
+    from app import diag
+    root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    assert diag.system_exe("sc.exe") == str(root / "System32" / "sc.exe")
+    assert diag.system_exe("taskkill.exe") == str(root / "System32" / "taskkill.exe")
+    assert diag.system_exe("powershell.exe") == str(root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    env = diag.ps_env()
+    modules = env["PSModulePath"].split(os.pathsep)
+    assert modules[0] == str(root / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+    assert all(Path(m).is_absolute() for m in modules)
+    assert os.environ.get("USERPROFILE", "\0") not in env["PSModulePath"]
+    calls = []
+    def fake_run(args, **kw):
+        calls.append((args, kw))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+    monkeypatch.setattr(diag.subprocess, "run", fake_run)
+    assert diag._run([diag.system_exe("sc.exe"), "query", "WinDivert"]) == (0, "")
+    assert calls[0][0] == [diag.system_exe("sc.exe"), "query", "WinDivert"]
+    diag._ps("env")
+    args, kw = calls[-1]
+    assert args[0] == diag.system_exe("powershell.exe") and args[-1] == diag.SCRIPTS["env"]
+    assert "-NoProfile" in args
+    assert kw["env"]["PSModulePath"] == env["PSModulePath"]
+    assert kw.get("shell") in (None, False)

@@ -12,7 +12,6 @@ class WindowBase(QWidget):
     # состояние и виджеты окна (значения и точные типы задаёт MainWindow)
     SETTINGS: Any
     _app_updating: Any
-    _auto_check: Any
     _auto_choice: Any
     _auto_enable_game_filter: Any
     _build: Any
@@ -22,6 +21,7 @@ class WindowBase(QWidget):
     _deferred_since: Any
     _diag_rows: Any
     _diag_running: Any
+    _engine_action: Any
     _fix_busy: Any
     _expect_running: Any
     _game_flags: Any
@@ -37,10 +37,9 @@ class WindowBase(QWidget):
     _last_diag: Any
     _last_tick: Any
     _light: Any
+    _locked_for_actions: Any
     _menu: Any
     _net: Any
-    _net_remembered: Any
-    _new_net: Any
     _next_health: Any
     _next_update_check: Any
     _on_game_check: Any
@@ -57,12 +56,12 @@ class WindowBase(QWidget):
     _tg_advised: Any
     _timer: Any
     _title_bar: Any
-    _upd: Any
+    _update_version_label: Any
     _update_deferred: Any
+    _show_history: Any
     _vpn_was: Any
     _wd_repaired_at: Any
     _workers: Any
-    _zapret2_on: Any
     act_toggle: Any
     activateWindow: Any
     add_game: Any
@@ -81,10 +80,15 @@ class WindowBase(QWidget):
     btn_check: Any
     btn_check_access: Any
     btn_diag: Any
+    btn_engine: Any
     btn_fix_all: Any
+    btn_game_profile: Any
     _sync_diag_controls: Any
+    _sync_engine_ui: Any
     btn_dns: Any
     btn_dns_provider: Any
+    btn_export_backup: Any
+    btn_import_backup: Any
     btn_desc_help: Any
     btn_mix: Any
     btn_preset_add: Any
@@ -92,7 +96,6 @@ class WindowBase(QWidget):
     btn_report: Any
     btn_site: Any
     btn_toggle: Any
-    btn_update: Any
     busy: Any
     busy_text: Any
     cancel_busy: Any
@@ -112,18 +115,25 @@ class WindowBase(QWidget):
     dns_edit: Any
     dns_mode_changed: Any
     dns_restore: Any
-    do_update: Any
+    engine: Any
+    engine_combo: Any
     error: Any
     exclude_app: Any
+    export_backup: Any
     fill_games: Any
+    fill_history: Any
     fix_all: Any
     fill_dns: Any
     fill_isp: Any
     findChildren: Any
     games_empty: Any
     hide: Any
+    hist_combo: Any
+    hist_detail: Any
     ignore_game: Any
+    import_backup: Any
     isVisible: Any
+    lbl_engine: Any
     lbl_games: Any
     lbl_isp: Any
     lbl_list_count: Any
@@ -141,14 +151,16 @@ class WindowBase(QWidget):
     notify: Any
     on_app_checked: Any
     on_check: Any
+    on_engine_choice: Any
     on_combo: Any
     on_diag_done: Any
     on_games_changed: Any
     on_ports: Any
     on_checks_saved: Any
     on_mix_deleted: Any
+    edit_game_profile: Any
+    save_game_profile: Any
     on_mix_saved: Any
-    on_update_checked: Any
     open_mix_page: Any
     open_presets: Any
     checks_box: Any
@@ -187,6 +199,7 @@ class WindowBase(QWidget):
     show_games_menu: Any
     show_strategy_help: Any
     start_runner: Any
+    switch_engine: Any
     start_watcher: Any
     status: Any
     stop_watcher: Any

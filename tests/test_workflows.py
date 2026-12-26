@@ -42,8 +42,37 @@ def test_tests_workflow_has_blocking_pytest_job():
                    and "полный" not in s.get("name", ""))
 
 
+def test_tests_workflow_audits_dev_dependencies_and_uses_locks():
+    d = _load(ROOT / ".github" / "workflows" / "tests.yml")
+    text = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    assert "workflow_dispatch" in text  # games-db запускает проверки PR явно
+    assert "requirements-dev.lock" in text
+    assert "pip_audit -r requirements.txt" not in text
+    audit = d["jobs"]["audit"]
+    names = " ".join(s.get("name", "") for s in audit["steps"])
+    assert "dev" in names.lower() and "pip_audit" in text
+
+
+def test_games_db_workflow_uses_pr_instead_of_pushing_protected_main():
+    text = (ROOT / ".github" / "workflows" / "games-db.yml").read_text(encoding="utf-8")
+    assert "git push" in text and "refs/heads/" in text  # ветка отчёта, не main
+    assert "gh pr create" in text and "Closes #" in text  # issue закроется после слияния
+    assert "gh workflow run tests.yml" in text  # проверки для PR от GITHUB_TOKEN
+    assert "git push origin main" not in text and "git push)" not in text
+    assert "Адреса добавлены" not in text  # не обещаем добавление до слияния
+
+
 def test_release_is_split_into_build_and_publish():
     d = _load(ROOT / ".github" / "workflows" / "release.yml")
     assert {"build", "publish"} <= set(d["jobs"])
     assert d["jobs"]["publish"].get("environment") == "release"
     assert d["permissions"] == {"contents": "read"}  # запись, только у publish
+
+
+def test_codeql_init_and_analyze_use_one_version():
+    """Dependabot приносит init и analyze отдельными PR, но CodeQL требует одну версию на все шаги."""
+    text = (ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
+    versions = re.findall(r"github/codeql-action/(?:init|analyze)@([0-9a-f]{40})", text)
+    assert len(versions) == 2, "в codeql.yml должны быть шаги init и analyze"
+    assert len(set(versions)) == 1, "init и analyze CodeQL должны быть одной версии"
+    assert versions == ["536ab0cf61cdc964bbc218ac93b5274e7c297b2c"] * 2  # v4.39.7, общий бамп

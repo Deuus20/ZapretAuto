@@ -22,13 +22,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import paths
+from app import engine as enginemod
+from app import engine2, paths
 from app.gui.shared import (
     AUTO,
     ROOT,
     TASK,
     UPDATE_EVERY,
     Worker,
+    backup,
     diag,
     dns,
     lists,
@@ -47,7 +49,14 @@ from .window_base import WindowBase
 if TYPE_CHECKING:
     pass
 
+ROLLBACK_MIN_DELAY = 300  # через сколько минут после удачного подбора проверяем новую стратегию
+
 class ActionsMixin(WindowBase):
+    def _locked_for_actions(self) -> bool:
+        """Идёт операция, которая не должна пересекаться с переключением/подбором/DNS/обновлением."""
+        return bool(self.busy or self._diag_running or self._fix_busy or self._dns_busy
+                    or getattr(self, "_app_updating", False))
+
     def notify(self, text: str):
         """Уведомление в трее; отключается галочкой «Уведомления»."""
         if self.settings.get("notifications", True):
@@ -55,7 +64,7 @@ class ActionsMixin(WindowBase):
 
     def run_diag(self):
         """Сначала обычные проверки, потом белые списки: их видно только без обхода, его выключаем на 5-10 с."""
-        if self.busy or self._diag_running or self._fix_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return  # второе нажатие «Найти проблемы» только смешало бы два прогона
         self._diag_running = True
         self.btn_diag.setText("Проверка...")
@@ -216,15 +225,35 @@ class ActionsMixin(WindowBase):
         self.lbl_list_count.setText(f"Записей: {n}")
 
     def load_list(self, *_):
-        if self.list_combo.currentData() == "apps_exclude":
-            self.list_edit.setPlainText("".join(x + "\n" for x in self.settings.get("apps_exclude", [])))
+        key = self.list_combo.currentData()
+        old_key = getattr(self, "_list_key", None)
+        if (old_key is not None and key != old_key
+                and self.list_edit.toPlainText() != getattr(self, "_list_loaded", "")):
+            if QMessageBox.question(
+                    self, "Списки", "В списке есть несохранённые изменения. Переключиться без сохранения?") \
+                    != QMessageBox.StandardButton.Yes:
+                i = self.list_combo.findData(old_key)
+                if i >= 0:
+                    self.list_combo.blockSignals(True)
+                    self.list_combo.setCurrentIndex(i)
+                    self.list_combo.blockSignals(False)
+                return
+        if key == "apps_exclude":
+            text = "".join(x + "\n" for x in self.settings.get("apps_exclude", []))
+            self.list_edit.setPlainText(text)
+            self._list_key, self._list_loaded = key, text
             self._update_list_count()
             return
-        p = lists.user_list_paths()[self.list_combo.currentData()]
+        p = lists.user_list_paths()[key]
         try:
-            self.list_edit.setPlainText(p.read_text(encoding="utf-8"))
-        except OSError:
-            self.list_edit.setPlainText("")
+            text = p.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""  # на чистой установке файла ещё нет: это норма, не пугаем пользователя
+        except (OSError, UnicodeDecodeError):
+            self.log(f"список {p.name} не прочитан: файл занят или в другой кодировке")
+            text = ""
+        self.list_edit.setPlainText(text)
+        self._list_key, self._list_loaded = key, text
         self._update_list_count()
 
     def save_list(self):
@@ -232,6 +261,8 @@ class ActionsMixin(WindowBase):
             apps = sorted({ln.strip().lower() for ln in self.list_edit.toPlainText().splitlines()
                            if ln.strip().lower().endswith(".exe")})
             self.save(apps_exclude=apps)
+            self._list_key = "apps_exclude"
+            self._list_loaded = self.list_edit.toPlainText()
             self._update_list_count()
             self.log("сохранён список программ, которые обход не трогает")
             return
@@ -244,16 +275,123 @@ class ActionsMixin(WindowBase):
                 "203.0.113.113/32" if p.name.startswith("ipset") else "domain.example.abc") + "\n"
             self.list_edit.setPlainText(text)
         from app import paths
-        paths.write_list(p, text)
+        try:
+            paths.write_list(p, text)
+        except OSError as e:
+            self.log(f"список {p.name} не сохранён: {e}")
+            QMessageBox.warning(self, "Списки", f"Не удалось сохранить {p.name}:\n{e}\n\n"
+                                "Текст остался в редакторе — исправьте причину и сохраните снова.")
+            return
         self._update_list_count()
+        self._list_key = self.list_combo.currentData()
+        self._list_loaded = self.list_edit.toPlainText()
         self.log(f"сохранён {p.name}")
 
+    # ---------- engine selection ----------
+    def on_engine_choice(self, _i: int = 0):
+        """Подсказка под списком относится к выбранному движку, а не к активному: иначе «Версия 1.10.4»
+        рядом с выбранным 2.0.0 выглядела как уже включённый 2.0.0."""
+        if not hasattr(self, "engine_combo"):
+            return
+        self.btn_engine.setText("Переключить")
+        chosen = enginemod.normalize(self.engine_combo.currentData())
+        if chosen == enginemod.FLOWSEAL2 and not engine2.installed():
+            self.lbl_engine.setText("Flowseal 2.0.0 не установлен в этой сборке")
+        elif chosen != self.engine:
+            self.lbl_engine.setText(f"Будет включён: {enginemod.title(chosen)}")
+        else:
+            self.lbl_engine.setText(f"Версия {enginemod.version(self.engine)}")
+
+    def _engine_action(self):
+        if not hasattr(self, "engine_combo"):
+            return
+        self.switch_engine(self.engine_combo.currentData())
+
+    def _sync_engine_ui(self):
+        """Вернуть карточку движка к реальному состоянию: combo = активный движок, подпись = его версия.
+
+        Вызывается только при постройке окна, старте и фактическом переключении. refresh() каждые 2 с
+        этого не делает: иначе выбранный в списке 2.0.0 сбрасывался до нажатия «Переключить»."""
+        if not hasattr(self, "engine_combo"):
+            return
+        i = self.engine_combo.findData(self.engine)
+        self.engine_combo.blockSignals(True)
+        self.engine_combo.setCurrentIndex(max(i, 0))
+        self.engine_combo.blockSignals(False)
+        self.on_engine_choice()
+        self._update_version_label()
+        if hasattr(self, "page_mix"):
+            # Ручной микс собирает пресеты 1.x: для 2.0.0 он несовместим и недоступен с пояснением.
+            manual = self.engine != enginemod.FLOWSEAL2
+            self.tabs.setTabVisible(self.tabs.indexOf(self.page_mix), manual)
+        if hasattr(self, "btn_mix"):
+            manual = self.engine != enginemod.FLOWSEAL2
+            self.btn_mix.setEnabled(manual and not self.busy)  # 2.0.0: недоступна, текст и подсказка объясняют
+            self.btn_mix.setText("Собрать микс вручную…" if manual else "Микс вручную (только 1.10.4)")
+            self.btn_mix.setToolTip(
+                "Взять Discord из одной стратегии, YouTube из другой, игры из третьей. Откроется страница "
+                "«Микс», результат сохранится пресетом «свой: …»." if manual else
+                "Ручной микс доступен только для Flowseal 1.10.4: пресеты 1.x несовместимы с 2.0.0. "
+                "Для 2.0.0 микс собирается автоматически во время подбора.")
+
+    def switch_engine(self, engine: str):
+        """Переключить движок: остановить старый, сохранить его стратегию, запустить новый."""
+        engine = enginemod.normalize(engine)
+        if engine == self.engine:
+            self._sync_engine_ui()
+            return
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
+            self._sync_engine_ui()
+            return
+        if engine == enginemod.FLOWSEAL2 and not engine2.installed():
+            self.log("Flowseal 2.0.0 не установлен в этой сборке")
+            self._sync_engine_ui()
+            return
+        if self.runner.running or self._expect_running:
+            if QMessageBox.question(self, "Движок", f"Переключить на {enginemod.title(engine)}?\n\n"
+                                   "Обход перезапустится, соединения на несколько секунд прервутся.") \
+                    != QMessageBox.StandardButton.Yes:
+                self._sync_engine_ui()
+                return
+            # The modal dialog runs a nested event loop: a timer could start a pick, diagnostics or a fix
+            # while it was open. Finishing the switch now would run that job under another engine and save
+            # its result to the wrong engine's strategy. Re-check the guard after the dialog.
+            if self.busy or self._diag_running or self._fix_busy:
+                self.log("переключение движка отложено: идёт подбор или диагностика")
+                self._sync_engine_ui()
+                return
+            if engine == self.engine:
+                self._sync_engine_ui()
+                return
+        old = self.engine
+        old_choice = self.settings.get("strategy") or {}
+        old_auto = self._auto_choice()  # «Авто» старого движка: sync before the switch drops the active copy
+        new_choice = self.settings.get(enginemod.STRATEGY_KEYS[engine]) or {}
+        was = self.runner.running or self._expect_running
+        self._expect_running = False
+        self._health_fails = 0  # судим о новом движке по новым проверкам, а не по сбоям старого
+        self.runner.stop()
+        kw: dict = {enginemod.STRATEGY_KEYS[old]: old_choice, "strategy": new_choice}
+        if old_auto:
+            kw[self._auto_key(old)] = old_auto
+        self.save(engine=engine, engine_choice_made=True, rollback={}, **kw)
+        self.settings = tester.load_settings()
+        self.engine = engine
+        self.runner = enginemod.runner(engine)
+        self.reload_strategies()
+        self._sync_engine_ui()
+        self.log(f"движок: {enginemod.title(engine)} {enginemod.version(engine)}")
+        if was or new_choice:
+            self.start_runner()
+        self.refresh()
+
     def start_runner(self):
-        if self.busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return False
-        s = tester.chosen_strategy()
+        self._check_note = ""  # старый результат ручной проверки не должен висеть после нового запуска
+        s = tester.chosen_strategy(self.engine)
         if not s:
-            self.error = "Стратегия не выбрана, нажмите «Подобрать лучшую стратегию»."
+            self.error = "Стратегия не выбрана, нажмите «Подобрать заново»."
             self.refresh()
             return False
         try:
@@ -265,6 +403,7 @@ class ActionsMixin(WindowBase):
             stats.record("start")
             self.error = ""
             self._expect_running = True
+            self._health_fails = 0  # прежние сбои относились к другому запуску/движку
         except Exception as e:  # noqa: BLE001
             self.log(f"ошибка запуска: {e}")
             self.error = "Не удалось запустить обход. Откройте раздел «Диагностика» → «Найти проблемы»."
@@ -286,6 +425,11 @@ class ActionsMixin(WindowBase):
 
     def save_report(self):
         default = str(Path.home() / "Desktop" / f"ZapretAuto-report-{time.strftime('%Y%m%d-%H%M')}.zip")
+        if QMessageBox.question(
+                self, "Отчёт",
+                "В архив попадут журнал, диагностика, настройки и ваши адреса проверок. "
+                "Не отправляйте его посторонним. Сохранить отчёт?") != QMessageBox.StandardButton.Yes:
+            return
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт", default, "Zip (*.zip)")
         if not path:
             return
@@ -304,11 +448,50 @@ class ActionsMixin(WindowBase):
             return logs.make_report(Path(path), rows)
         self._run(work, done)
 
+    def export_backup(self):
+        """Сохранить settings.json и свои пресеты в zip: пригодится при переустановке/переносе."""
+        default = str(Path.home() / "Desktop" / f"ZapretAuto-backup-{time.strftime('%Y%m%d-%H%M')}.zip")
+        path, _ = QFileDialog.getSaveFileName(self, "Экспортировать настройки и пресеты", default, "Zip (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            info = backup.export_backup(path)
+        except OSError as e:
+            self.log(f"экспорт настроек: ошибка {e}")
+            QMessageBox.warning(self, "Экспорт", f"Не удалось сохранить резервную копию:\n{e}")
+            return
+        self.log(f"резервная копия сохранена: {path} (пресетов: {info['presets']})")
+        QMessageBox.information(self, "Экспорт", f"Сохранено:\n{path}\n\nПресетов: {info['presets']}.")
+
+    def import_backup(self):
+        """Восстановить настройки и пресеты из zip. Применяется после перезапуска программы."""
+        path, _ = QFileDialog.getOpenFileName(self, "Импортировать настройки и пресеты", "",
+                                              "Zip (*.zip)")
+        if not path:
+            return
+        if QMessageBox.question(self, "Импорт", "Заменить текущие настройки и пресеты настройками из архива?\n\n"
+                                "Текущие settings.json и пресеты с теми же именами сохранятся в data/import-backup.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            info = backup.import_backup(path)
+        except (OSError, ValueError) as e:
+            self.log(f"импорт настроек: ошибка {e}")
+            QMessageBox.warning(self, "Импорт", f"Архив не импортирован:\n{e}")
+            return
+        self.log(f"настройки и пресеты импортированы из {path} (пресетов: {info['presets']})")
+        QMessageBox.information(self, "Импорт", "Настройки и пресеты импортированы.\n\n"
+                                "Перезапустите ZapretAuto, чтобы они применились. "
+                                "Текущие файлы сохранены в data/import-backup.")
+
     def pause(self, minutes: int):
         """Turn the bypass off for a while (e.g. a site that dislikes it) and back on automatically."""
         if self.busy or not self.runner.running:
             return
         self._expect_running = False
+        self._health_fails = 0
         self.runner.stop()
         stats.record("stop")
         self._resume_at = time.time() + minutes * 60
@@ -328,7 +511,11 @@ class ActionsMixin(WindowBase):
         """'Site does not open': test it, add to the bypass list, re-test, explain the outcome."""
         text, ok = QInputDialog.getText(self, "Сайт не открывается", "Адрес сайта (например example.com):")
         dom = re.sub(r"^(https?://)?([^/:?#]+).*$", r"\2", (text or "").strip()).lower()
-        if not ok or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", dom):
+        if not ok:
+            return
+        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", dom):
+            QMessageBox.information(self, "Проверка сайта",
+                                    "Нужен домен вроде example.com (без пути и порта).")
             return
         def work(log):
             return _with_direct_path(lambda: _site_check(dom, self.runner.running))
@@ -347,7 +534,8 @@ class ActionsMixin(WindowBase):
     def _health(self):
         """Background check of key services; two failed checks in a row -> re-pick automatically.
         Once an hour a short YouTube sample is added: the site may open while video is throttled."""
-        if self._health_running or self.busy or not self.runner.running:
+        if (self._health_running or self._locked_for_actions() or getattr(self, "_check_running", False)
+                or not self.runner.running):
             return
         speed = time.time() - getattr(self, "_last_speed_check", 0) > 3600
         if speed:
@@ -363,40 +551,90 @@ class ActionsMixin(WindowBase):
             self.set_chips(res)
             if all(core):
                 self._health_fails = 0
+                self._check_note = ""
+                self._settle_rollback()
                 self._telegram_hint(res)
-                if not getattr(self, "_net_remembered", False) and not self._zapret2_on():
-                    self._net_remembered = True  # works here: remember it for this ISP (once per network)
-                    c = self.settings.get("strategy")
-                    if c:
-                        self._run(lambda log: tester.remember_network(c), lambda _: None)
                 return
             self._health_fails += 1
             bad = ", ".join(k for k, v in res.items() if not v)
             self.log(f"проверка: не работает {bad} ({self._health_fails}/2)")
             self._next_health = time.time() + 60  # re-check soon
-            if self._health_fails >= 2 and self._zapret2_on():
-                self._health_fails = 0  # a pick would test winws strategies: not what runs now
-                self._zapret2_revert(bad)
-                return
             if self._health_fails >= 2 and self.settings.get("auto_repick", True):
                 self._health_fails = 0
+                if self._maybe_rollback():
+                    self._next_health = time.time() + 600
+                    return
+                wait = self._rollback_wait()
+                if wait is not None:
+                    self.log("новая стратегия ещё проверяется, откат или подбор после 5 минут")
+                    self._next_health = time.time() + wait + 1
+                    return
                 if self._game_running():
                     if not self._repick_pending:
                         self._repick_pending = True
                         self.notify(f"Перестало работать: {bad}. "
                                               "Починю после игры, чтобы не прерывать матч.")
                     return
-                if (time.time() - self.settings.get("last_auto_repick", 0) < 6 * 3600
-                        and not getattr(self, "_new_net", False)):
+                if time.time() - self.settings.get("last_auto_repick", 0) < 6 * 3600:
                     self.log("автоподбор уже был недавно, жду, чтобы не дёргать обход")
                     return
                 self.save(last_auto_repick=time.time())
-                self._new_net = False
                 stats.record("repick", reason=bad)
                 self.notify(f"Перестало работать: {bad}. Подбираю стратегию заново…")
                 self._repair = True
                 self.autopick()
         self._run(lambda log: tester.quick_check(light=True, speed=speed), done)  # no 1 MB test every 10 min
+
+    def _settle_rollback(self):
+        """Новая стратегия прошла проверку: откат больше не нужен. До 5 минут после подбора ждём
+        следующей проверки, а не считаем ранний успех окончательным."""
+        r = self.settings.get("rollback") or {}
+        if not r:
+            return
+        if (r.get("engine") != self.engine or r.get("candidate") != self.settings.get("strategy")
+                or not r.get("previous")):
+            self.save(rollback={})
+            return
+        elapsed = time.time() - r.get("at", 0)
+        if elapsed < ROLLBACK_MIN_DELAY:
+            self._next_health = time.time() + (ROLLBACK_MIN_DELAY - elapsed) + 1
+            return
+        self.log("новая стратегия прошла проверку, откат не нужен")
+        self.save(rollback={})
+
+    def _maybe_rollback(self) -> bool:
+        """Вернуть стратегию, которая работала до последнего подбора, если новая не проходит проверки.
+
+        Полный повторный подбор не нужен: прежний выбор уже проверен и сохранён в settings. Откат
+        срабатывает только через 5+ минут после подбора, если текущая стратегия всё ещё та же."""
+        r = self.settings.get("rollback") or {}
+        if not r or r.get("engine") != self.engine:
+            return False
+        if r.get("candidate") != self.settings.get("strategy") or not r.get("previous"):
+            self.save(rollback={})
+            return False
+        elapsed = time.time() - r.get("at", 0)
+        if elapsed < ROLLBACK_MIN_DELAY:
+            return False  # новая стратегия ещё проверяется
+        prev = r["previous"]
+        self.log("новая стратегия не прошла проверку, возвращаю прежнюю рабочую")
+        self.save(strategy=prev, rollback={},
+                  **{self._auto_key(): r.get("previous_auto") or {}},
+                  **{enginemod.STRATEGY_KEYS[self.engine]: prev})
+        stats.record("rollback", to=prev.get("base", "?"))
+        if self.start_runner():
+            self.notify("Новая стратегия не подошла, вернул прежнюю рабочую.")
+            return True
+        self.log("прежняя стратегия тоже не запустилась, нужен новый подбор")
+        return False
+
+    def _rollback_wait(self) -> float | None:
+        """Сколько осталось до 5 минут, если откат для текущей стратегии ещё не наступил по времени."""
+        r = self.settings.get("rollback") or {}
+        if (not r or r.get("engine") != self.engine or r.get("candidate") != self.settings.get("strategy")
+                or not r.get("previous")):
+            return None
+        return max(0.0, ROLLBACK_MIN_DELAY - (time.time() - r.get("at", 0)))
 
     def _telegram_hint(self, res: dict):
         """Telegram gets its own answer: the bypass beats DPI on its sites, but not a block by IP address."""
@@ -414,78 +652,10 @@ class ActionsMixin(WindowBase):
                 self.log(msg)
         self._run(lambda log: tester.telegram_ws_alive(), done)
 
-    def _zapret2_revert(self, bad: str):
-        """zapret2 не справился: вернуться к обычному движку и сохранённой стратегии этой сети."""
-        from app import zapret2
-        if zapret2.decide(2, True, self.settings.get("zapret2_auto", True),
-                          self.settings.get("last_zapret2_switch", 0)) != "revert":
-            self.log(f"режим zapret2: не работает {bad}, но движок меняю не чаще раза в 6 часов")
-            return
-        if not self.settings.get("strategy"):
-            self.log(f"zapret2: не работает {bad}, а вернуть не на что: нажмите «Подобрать заново»")
-            return
-        self.save(zapret2=False, last_zapret2_switch=time.time())
-        self.cb["zapret2"].blockSignals(True)
-        self.cb["zapret2"].setChecked(False)
-        self.cb["zapret2"].blockSignals(False)
-        self.log(f"zapret2 не справился ({bad}), возвращаюсь к обычному обходу")
-        self.notify("zapret2 не справился, вернул обычный обход.")
-        self.start_runner()
-        self.refresh()
-
-    def _zapret2_offer(self) -> bool:
-        """Подбор не нашёл рабочую стратегию: другой движок может. В первый раз спрашиваем, дальше решаем сами."""
-        from app import zapret2
-        if not self.settings.get("zapret2_auto", True) or self._zapret2_on():
-            return False
-        if zapret2.decide(2, False, True, self.settings.get("last_zapret2_switch", 0)) != "install":
-            self.log("движок не меняю: недавно уже переключал (не чаще раза в 6 часов)")
-            return False
-        if not self.settings.get("zapret2_asked"):
-            self.save(zapret2_asked=True)
-            box = QMessageBox(self)
-            box.setWindowTitle("Не помогло автоматически")
-            box.setText("Подбор не нашёл рабочую стратегию. Попробовать движок zapret2?\n\n"
-                        "Он подбирает стратегию для каждого сайта сам. При первом включении скачается около 4 МБ, "
-                        "файлы проверяются по контрольным суммам.")
-            yes = box.addButton("Попробовать zapret2", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("Остаться на обычном обходе", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            if box.clickedButton() is not yes:
-                self.save(zapret2_auto=False)
-                self.log("zapret2 сам включать не буду, можно включить вручную в «Дополнительно»")
-                return False
-        self.save(last_zapret2_switch=time.time())
-        self._expect_running = True
-        self.set_zapret2(True)
-        return True
-
     def _network_changed(self):
-        """Another ISP (ASN): switch to the strategy picked there before, without a pick. An unknown ISP may be
-        re-picked at once if checks fail (the 6 h pause between automatic picks is for one network)."""
-        if tester.vpn_active():
-            return
-        from app import sharedb
-        def done(who):
-            if not who or who[0] == self.settings.get("net_asn"):
-                return
-            self.save(net_asn=who[0])
-            self._net_remembered = False
+        """Сеть сменилась: обновить подпись провайдера. Стратегию из старой сети не подставляем."""
+        if not tester.vpn_active():
             self.fill_isp()
-            mem = (self.settings.get("networks") or {}).get(who[0])
-            if not mem:
-                self._new_net = True
-                self.log(f"новая сеть: {who[1]} ({who[0]}), если что-то не откроется, подберу стратегию для неё")
-                return
-            self._new_net = False
-            if mem["choice"] == self.settings.get("strategy") or self.busy or self._zapret2_on():
-                return
-            self.save(strategy=mem["choice"], auto_choice=mem["choice"])
-            self.log(f"сеть {who[1]}: включаю стратегию, подобранную для неё раньше")
-            if self.runner.running:
-                self.start_runner()
-            self.refresh()
-        self._run(lambda log: sharedb.isp(), done)
 
     def _vpn_off(self):
         """VPN switched off: Discord stays stuck on connections made through it until restarted."""
@@ -511,7 +681,6 @@ class ActionsMixin(WindowBase):
                 and now >= getattr(self, "_next_update_check", now + 1) and not self._game_running()
                 and not self._update_deferred(now)):
             self._next_update_check = now + UPDATE_EVERY  # the app runs for weeks: don't update only at start
-            self._auto_check = True
             self.check_update()
         if self._ticks % 5 == 0:
             self.apply_theme()  # Windows light/dark switched: follow it live
@@ -537,7 +706,7 @@ class ActionsMixin(WindowBase):
             self._crashes = [t for t in self._crashes if now - t < 600] + [now]
             if len(self._crashes) <= 3:
                 from app import runner as runner_mod
-                out = runner_mod.last_output()
+                out = runner_mod.last_output(engine=self.engine)
                 if runner_mod.windivert_service_error(out):  # драйвер не стартует: починка важнее перезапуска
                     self._repair_windivert()
                 else:
@@ -603,6 +772,8 @@ class ActionsMixin(WindowBase):
         return w
 
     def check_access(self, notify: bool = False):
+        if self._locked_for_actions():
+            return  # подбор/обновление останавливает обход: проверка увидит его выключенным и соврёт
         if self._diag_running or self._fix_busy:
             return  # проверка доступа во время диагностики видит выключенный обход и врёт
         if getattr(self, "_check_running", False):  # уже идёт: второй прогон только испортил бы результат
@@ -622,14 +793,16 @@ class ActionsMixin(WindowBase):
                 self.check_access(pending_notify)  # изменения пришли во время прогона: проверяем заново
                 return
             if not res:
-                self.substatus.setText("VPN не пускает трафик мимо себя, проверка невозможна, пока он включён"
-                                       if tester.vpn_active() else "Не удалось проверить")
+                self._check_note = ("VPN не пускает трафик мимо себя, проверка невозможна, пока он включён"
+                                    if tester.vpn_active() else "Не удалось проверить")
+                self.substatus.setText(self._check_note)
                 return
             txt = "   ".join(f"{k} {'✓' if ok else '✗'}" for k, ok in res.items())
             self.set_chips(res)
             self.log("проверка доступа: " + txt)
-            self.substatus.setText("Всё работает" if all(res.values()) else
-                                   "Если что-то ✗, нажмите «Подобрать лучшую стратегию»")
+            self._check_note = "" if all(res.values()) else "Если что-то ✗, нажмите «Подобрать заново»"
+            self._last_check = (time.time(), all(res.values()))
+            self.substatus.setText(self._check_note or "Всё работает")
             if notify:  # asked from the tray menu: answer there too
                 self.notify(txt)
         self._run(lambda log: tester.quick_check(), done)
@@ -646,7 +819,7 @@ class ActionsMixin(WindowBase):
 
     def dns_apply(self):
         """Проверить и поставить DNS: авто-подбор лучшего, популярный из списка или свой."""
-        if self.busy or self._dns_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return  # второе нажатие во время проверки не меняло бы DNS ещё раз
         mode = self.dns_combo.currentData()
         if mode == "provider":
@@ -690,7 +863,7 @@ class ActionsMixin(WindowBase):
 
     def dns_restore(self):
         """Вернуть DNS от провайдера (DHCP)."""
-        if self.busy or self._dns_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return
         self._dns_busy = True
         self.btn_dns.setEnabled(False)
@@ -771,62 +944,96 @@ class ActionsMixin(WindowBase):
                                         for exe, g in self.watcher.games().items()))
 
     def toggle(self):
-        if self.busy or self._diag_running or self._fix_busy:
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return  # диагностика на время проверки выключает обход: включение посреди неё испортило бы результат
         self.error = ""
         self._resume_at = 0  # a manual on/off cancels a timed pause
         if self.runner.running:
             self._expect_running = False
+            self._health_fails = 0
             self.runner.stop()
             stats.record("stop")
             self.set_chips({})
+            self._check_note = ""
             self.log("остановлено")
             self.refresh()
         elif not self.start_runner() and not self.settings.get("strategy"):
             self.ask_autopick()
 
+    def _auto_key(self, engine: str | None = None) -> str:
+        """Settings key of the «Авто» result of an engine: 1.x and 2.0 must not restore each other's pick."""
+        return f"auto_choice_{engine or self.engine}"
+
     def _auto_choice(self) -> dict | None:
-        """Result of the last auto-pick (a single strategy or a mix). Older versions did not store it: then the
-        current strategy counts as auto when it came from a pick (last_pick present) or is a mix."""
-        c = self.settings.get("auto_choice")
+        """Result of the last auto-pick of the active engine (a single strategy or a mix).
+
+        A shared legacy `auto_choice` is honoured while the last pick is known to belong to this engine (or the
+        owner is not recorded yet): old builds had one value for both engines, and using it after a switch restored
+        the other engine's pick. Migration moves it to the per-engine key. Older still versions did not store it:
+        then the current strategy counts as auto when it came from a pick (last_pick present) or is a mix."""
+        c = self.settings.get(self._auto_key())
         if c:
             return c
         cur = self.settings.get("strategy")
+        legacy = self.settings.get("auto_choice")
+        owner = self.settings.get("last_pick_engine")
+        if legacy and (owner is None or owner == self.engine):
+            return legacy
+        # last_pick is global, like the legacy auto_choice: it only vouches for the engine that made that pick.
+        # Without this check a manual strategy of the other engine showed as «Авто» right after a switch.
+        if (owner or "zapret1") != self.engine:
+            return None
         return cur if cur and (self.settings.get("last_pick") or cur.get("picks")) else None
+
+    def _store_strategy(self, choice: dict, auto: bool = False) -> None:
+        """Save the active engine's strategy. `strategy` is what runs now, `strategy_<engine>` is what returns
+        after switching away and back; auto=True also remembers the choice as this engine's «Авто»."""
+        kw = {enginemod.STRATEGY_KEYS[self.engine]: choice}
+        if auto:
+            kw[self._auto_key()] = choice
+        self.save(strategy=choice, **kw)
 
     def on_combo(self, i):
         if i == 0:
             auto = self._auto_choice()
             if not auto:
                 QMessageBox.information(self, "ZapretAuto", "Стратегия ещё не подбиралась. "
-                                        "Нажмите «Подобрать лучшую стратегию».")
+                                        "Нажмите «Подобрать заново».")
                 self.refresh()
                 return
-            self.save(strategy=auto)
+            self._store_strategy(auto, auto=True)
         else:
-            self.save(strategy={"base": self.combo.itemText(i), "picks": {}})
+            self._store_strategy({"base": self.combo.itemText(i), "picks": {}})
+        if self.settings.get("rollback"):
+            self.save(rollback={})  # пользователь выбрал стратегию сам: прежняя больше не «предыдущая рабочая»
         if self.runner.running:
             self.start_runner()
         self.refresh()
 
     def reload_strategies(self):
-        """Перечитать список: после добавления своего пресета он должен появиться сразу, без перезапуска."""
+        """Перечитать список активного движка: после добавления пресета он должен появиться сразу."""
         cur = self.combo.currentText()
-        names = [s.name for s in strategies.load_all()]
+        names = [s.name for s in enginemod.strategies_for(self.engine)]
         self.combo.blockSignals(True)
         self.combo.clear()
         self.combo.addItem(AUTO)
         self.combo.addItems(names)
         self.combo.setCurrentIndex(max(self.combo.findText(cur), 0))
         self.combo.blockSignals(False)
+        if not names and self.engine == enginemod.FLOWSEAL2:
+            self.log("у Flowseal 2.0.0 нет разобранных стратегий: проверьте установку движка")
         base = (self.settings.get("strategy") or {}).get("base")
-        if base and base not in names:  # файл пресета удалили мимо приложения: ссылка на него мертва
-            self.save(strategy={})
+        if names and base and base not in names:  # файл пресета удалили мимо приложения: ссылка на него мертва
+            self._store_strategy({})
             self.log(f"стратегия {base} больше не найдена: выберите другую в списке")
 
     def add_preset(self):
         """Свой general*.bat: файл не выполняется, а проверяется и копируется в data/presets."""
         if self.busy:
+            return
+        if self.engine == enginemod.FLOWSEAL2:
+            QMessageBox.information(self, "Свой пресет", "Пресеты формата 1.x несовместимы с Flowseal 2.0.0. "
+                                    "Для нового движка используйте встроенные стратегии.")
             return
         path, _ = QFileDialog.getOpenFileName(self, "Свой пресет стратегии", "", "Пресеты zapret (*.bat)")
         if not path:
@@ -842,6 +1049,13 @@ class ActionsMixin(WindowBase):
 
     def open_mix_page(self):
         """Ручной микс живёт на отдельной странице: в диалоге длинные группы наезжали друг на друга."""
+        if self.engine == enginemod.FLOWSEAL2:
+            msg = ("Ручной микс доступен только для Flowseal 1.10.4: пресеты 1.x несовместимы с 2.0.0. "
+                   "Для 2.0.0 микс собирается автоматически во время подбора стратегии.")
+            self.log(msg)
+            if self.isVisible():
+                QMessageBox.information(self, "Микс", msg)
+            return
         c = self.settings.get("strategy") or {}
         self.page_mix.reload(c.get("base"), c.get("picks"))
         self.tabs.setCurrentWidget(self.page_mix)
@@ -877,30 +1091,35 @@ class ActionsMixin(WindowBase):
     def on_mix_deleted(self, name: str):
         """Пресет удалён: перечитать список и убрать ссылки на него из сохранённых комбинаций."""
         self.reload_strategies()
-        auto = self.settings.get("auto_choice")
+        auto = self.settings.get(self._auto_key())
         if auto and self._preset_used(auto, name):  # на него мог опираться «Авто» (результат подбора)
-            self.save(auto_choice=self._without_preset(dict(auto), name) or {})
+            self.save(**{self._auto_key(): self._without_preset(dict(auto), name) or {}})
         c = self.settings.get("strategy") or {}
         if not self._preset_used(c, name):
             self.refresh()
             return
         if c.get("base") != name:  # была замена группы: она снова берётся из основы
-            self.save(strategy=self._without_preset(dict(c), name) or {})
+            self._store_strategy(self._without_preset(dict(c), name) or {})
             self.log(f"пресет {name} удалён: эта группа снова из основы")
             if self.runner.running and not self.busy:
                 self.start_runner()
             self.refresh()
             return
         auto = self._auto_choice()
-        if auto and auto.get("base") in {s.name for s in strategies.load_all()} \
+        if auto and auto.get("base") in {s.name for s in enginemod.strategies_for(self.engine)} \
                 and not self._preset_used(auto, name):
-            self.save(strategy=auto, auto_choice=auto)
+            self._store_strategy(auto, auto=True)
             self.log(f"пресет {name} удалён, включена прежняя комбинация")
             if self.runner.running and not self.busy:
                 self.start_runner()
         else:
-            self.save(strategy={})
-            self.log(f"пресет {name} удалён: выберите стратегию в списке")
+            self._store_strategy({})
+            if self.runner.running and not self.busy:
+                self._expect_running = False
+                self.runner.stop()
+                stats.record("stop")
+                self.set_chips({})
+            self.log(f"пресет {name} удалён: обход остановлен, выберите стратегию в списке")
         self.refresh()
 
     def _report_actions(self) -> QMenu:
@@ -912,7 +1131,11 @@ class ActionsMixin(WindowBase):
 
     def report_menu(self):
         """Открыть меню отчёта под кнопкой «Отчёт…»."""
-        self._report_actions().exec(self.btn_report.mapToGlobal(QPoint(0, self.btn_report.height() + 4)))
+        m = self._report_actions()
+        try:
+            m.exec(self.btn_report.mapToGlobal(QPoint(0, self.btn_report.height() + 4)))
+        finally:
+            m.deleteLater()  # a new QMenu per click was left for the app's lifetime (one per report)
 
     def on_checks_saved(self, cfg: dict):
         """Карточка «Проверки» изменилась: сохранить и обновить плашки (одним прогоном на серию правок)."""
@@ -948,14 +1171,14 @@ class ActionsMixin(WindowBase):
     def on_check(self, key, v):
         self.save(**{key: v})
         if key == "autostart":
-            self.set_autostart(v)
+            if v and not self.set_autostart(v) and self.isVisible():
+                QMessageBox.information(self, "Автозапуск", "Автозапуск не включён.\n\n" +
+                                        (getattr(self, "_autostart_error", "") or "Подробности в журнале."))
         elif key == "game_watch":
             self.start_watcher() if v else self.stop_watcher()
         elif key == "telegram":
             from app import lists
             self._run(lambda log: lists.set_telegram(v, log), lambda _: None)  # winws reloads the file itself
-        elif key == "zapret2":
-            self.set_zapret2(v)
         elif key == "game_capture":
             if self.watcher:
                 self.watcher.set_capture(v)
@@ -968,13 +1191,6 @@ class ActionsMixin(WindowBase):
             self.start_runner()
         elif key == "games_web_bypass" and self.watcher:
             self.watcher.refresh_lists()  # ipset-exclude-games.txt: winws re-reads it live
-
-    def _zapret2_on(self) -> bool:
-        """zapret2 mode is what runs (or would run): enabled and its files are in place."""
-        if not self.settings.get("zapret2"):
-            return False
-        from app import zapret2
-        return zapret2.installed()
 
     def on_ports(self, proto: str):
         """Save the game filter ports; a bad value is shown in red and not applied."""
@@ -992,33 +1208,32 @@ class ActionsMixin(WindowBase):
         if self.runner.running and not self.busy and self._game_flags()[0 if proto == "tcp" else 1]:
             self.start_runner()  # the filter ports are fixed at start
 
-    def set_zapret2(self, on: bool):
-        """Switch the engine: download winws2 on first use, then restart the bypass with it (or back)."""
-        from app import zapret2
-        if self._zapret2_busy:
-            return  # первая загрузка уже идёт: второе переключение оставило бы настройку и движок разными
-        def switched(ok):
-            if not ok:
-                self.error = "Не удалось скачать zapret2, подробности в журнале."
-                self.cb["zapret2"].blockSignals(True)
-                self.cb["zapret2"].setChecked(False)
-                self.cb["zapret2"].blockSignals(False)
-                self.save(zapret2=False)
-            self.log("режим zapret2 " + ("включён: стратегии переключаются сами для каждого сайта" if on and ok
-                                         else "выключен"))
-            if self.runner.running or self._expect_running:
-                self.start_runner()
-            self.refresh()
-        if on and not zapret2.installed():
-            self._zapret2_busy = True
-            self.cb["zapret2"].setEnabled(False)  # галочка ждёт загрузки: иначе она включит и выключит движок
-            def installed(ok):
-                self._zapret2_busy = False
-                self.cb["zapret2"].setEnabled(True)
-                switched(ok)
-            self._run(lambda log: zapret2.install(log), installed)
-        else:
-            switched(True)
+    @staticmethod
+    def autostart_blocked_reason() -> str | None:
+        """Почему нельзя создавать задачу автозапуска с правами администратора, или None.
+
+        Задача регистрируется с RunLevel Highest. Если запускаемый файл лежит в папке, куда может писать обычный
+        пользователь (портативная копия в профиле, Рабочий стол, временная папка), любой процесс этого
+        пользователя может подменить exe и получить администратора при входе в Windows. Поэтому задача — только
+        для установленной копии из защищённой системной папки (Program Files / Windows), не для портативной и
+        не при запуске из исходников. ACL целевой папки отдельно не читаем: в Program Files есть ACE
+        TrustedInstaller, из-за которого проверка «кто может писать» даёт ложное «может писать» даже там."""
+        import os
+        if not getattr(sys, "frozen", False):
+            return ("автозапуск доступен только установленной версии ZapretAuto: задача с правами администратора "
+                    "не создаётся для запуска из исходников. Установите программу в Program Files.")
+        if paths.PORTABLE:
+            return ("портативная копия не создаёт задачу автозапуска с правами администратора: из пользовательской "
+                    "папки это небезопасно. Установите ZapretAuto в Program Files — или запускайте вручную.")
+        root = Path(sys.executable).resolve().parent
+        trusted = [Path(os.environ.get("ProgramFiles") or r"C:\Program Files"),
+                   Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"),
+                   Path(os.environ.get("SystemRoot") or r"C:\Windows")]
+        if not any(root == t.resolve() or t.resolve() in root.parents for t in trusted):
+            return ("программа запускается из папки, доступной для записи обычному пользователю, а задача "
+                    "автозапуска создаётся с правами администратора: из такой папки это небезопасно. "
+                    "Установите ZapretAuto в Program Files — или запускайте вручную.")
+        return None
 
     @staticmethod
     def autostart_command() -> list[str]:
@@ -1039,12 +1254,46 @@ class ActionsMixin(WindowBase):
               f"$p = New-ScheduledTaskPrincipal -UserId {q(user)} -LogonType Interactive -RunLevel Highest; "
               f"Register-ScheduledTask -TaskName {q(TASK)} -Action $a -Trigger $t -Settings $s -Principal $p "
               "-Force | Out-Null")
-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
+        return [diag.system_exe("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
 
-    def set_autostart(self, on: bool):
-        cmd = self.autostart_command() if on else ["schtasks", "/Delete", "/F", "/TN", TASK]
-        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
-        self.log(f"автозапуск {'вкл' if on else 'выкл'}: " + ("ок" if r.returncode == 0 else (r.stderr or r.stdout).strip()))
+    def _autostart_off(self):
+        """Задачу не создали: не оставлять галочку и настройку включёнными."""
+        try:
+            self.save(autostart=False)
+        except OSError as e:  # занятый settings.json не должен ронять старт программы
+            self.log(f"не удалось сохранить настройку автозапуска: {e}")
+        cb = getattr(self, "cb", {}).get("autostart")
+        if cb is not None and cb.isChecked():
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+
+    def set_autostart(self, on: bool) -> bool:
+        self._autostart_error = ""
+        if on:
+            blocked = self.autostart_blocked_reason()
+            if blocked:
+                self._autostart_error = blocked
+                self.log("автозапуск не включён: " + blocked)
+                self._autostart_off()
+                return False
+        cmd = (self.autostart_command() if on
+               else [diag.system_exe("schtasks.exe"), "/Delete", "/F", "/TN", TASK])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000,
+                               env=diag.ps_env() if on else None)
+        except OSError as e:
+            self.log(f"автозапуск {'вкл' if on else 'выкл'}: не удалось запустить ({e})")
+            if on:
+                self._autostart_error = f"не удалось запустить PowerShell: {e}"
+                self._autostart_off()
+            return False
+        ok = r.returncode == 0
+        self.log(f"автозапуск {'вкл' if on else 'выкл'}: " + ("ок" if ok else (r.stderr or r.stdout).strip()))
+        if on and not ok:
+            self._autostart_error = (r.stderr or r.stdout).strip() or "PowerShell вернул ошибку"
+            self._autostart_off()
+        return ok
 
     def ask_autopick(self):
         self.show_window()
@@ -1057,14 +1306,7 @@ class ActionsMixin(WindowBase):
             self.autopick()
 
     def autopick(self, *_):
-        if self.busy or self._diag_running or self._fix_busy:
-            return
-        if self._zapret2_on():  # the pick tests winws strategies: it would not change anything in zapret2 mode
-            self.log("режим zapret2: стратегии переключаются сами, подбор не нужен")
-            if self.isVisible():
-                QMessageBox.information(self, "ZapretAuto", "Включён режим zapret2: он сам переключает стратегии для "
-                                        "каждого сайта, подбор не нужен. Чтобы подобрать стратегию обычным способом, "
-                                        "выключите «zapret2 (эксперимент)» в разделе «Дополнительно».")
+        if self._locked_for_actions() or getattr(self, "_check_running", False):
             return
         vpn = tester.vpn_active()
         if vpn:
@@ -1077,6 +1319,7 @@ class ActionsMixin(WindowBase):
         self._expect_running = False
         self.runner.stop()
         self.busy = True
+        self._check_note = ""
         self.busy_text = "Подбираю стратегию…"
         self.error = ""
         self.refresh()
@@ -1088,8 +1331,8 @@ class ActionsMixin(WindowBase):
             m = re.match(r"\[(\d+)/(\d+)\]", t)
             if m:
                 done, total = int(m.group(1)), int(m.group(2))
-                # remaining strategies + ~8 final re-tests, at the pace measured so far
-                left = (time.time() - t_start) / done * (total - done + 8)
+                # remaining fast strategies + до 5 финалистов по ROUNDS прогонов
+                left = (time.time() - t_start) / done * (total - done + 5 * tester.ROUNDS)
                 eta = f", осталось около {max(1, round(left / 60))} мин" if done >= 2 else ""
                 self.substatus.setText(f"Проверено стратегий: {done} из {total}{eta}")
                 self.progress.setRange(0, int(m.group(2)) + 4)
@@ -1099,16 +1342,34 @@ class ActionsMixin(WindowBase):
                 self.progress.setValue(self.progress.maximum() - 2)
         self._cancel, self._cancellable = False, True
         ignore = bool(getattr(self, "_pick_ignore", False) or self.settings.get("pick_ignore_dns", False))
-        self._run(lambda log: tester.auto_pick(log, stop=lambda: self._cancel, ignore_dns=ignore),
+        self._run(lambda log: tester.auto_pick(log, stop=lambda: self._cancel, ignore_dns=ignore,
+                                               engine=self.engine),
                   self._autopick_done, line)
 
     def _autopick_done(self, res):
         self.busy = False
         before = (self.settings.get("strategy") or {})
+        before_auto = self.settings.get(self._auto_key()) or {}
+        before_pick = self.settings.get("last_pick")
         self.settings = tester.load_settings()
         after = self.settings.get("strategy") or {}
+        if after:  # запомнить выбор именно для этого движка: при переключении он вернётся
+            # «Авто» тоже своё у каждого движка: результат подбора 2.0.0 не должен вернуться на 1.10.4
+            self._store_strategy(after, auto=bool(res))
+        if self.settings.get("last_pick") != before_pick:
+            self.save(last_pick_engine=self.engine)  # кому принадлежит общий last_pick (подсказка для «Авто»)
         if res and after != before:
             stats.record("switch", to=after.get("base", "?") + (" + микс" if after.get("picks") else ""))
+        rollback = {}
+        if res and after and before and after != before:
+            # Новая стратегия уже запущена; через 5 минут проверка решит, оставлять ли её. Прежнюю
+            # рабочую помним вместе с её «Авто», чтобы вернуть без нового полного подбора.
+            rollback = {"engine": self.engine, "previous": before, "previous_auto": before_auto,
+                        "candidate": after, "at": time.time()}
+        if res:  # отмена/неудача не должна отменять откат, обещанный предыдущему подбору
+            self.save(rollback=rollback)
+            if rollback:
+                self._next_health = time.time() + ROLLBACK_MIN_DELAY
         cancelled = self._cancel
         self._cancel = self._cancellable = False
         self.btn_cancel.setEnabled(True)
@@ -1134,8 +1395,8 @@ class ActionsMixin(WindowBase):
         if res:
             self.start_runner()
             self._pick_summary()
+            self.fill_history()
             self._offer_autostart()
-            self._offer_share()
             self.fill_isp()
         elif cancelled:
             if self.settings.get("strategy"):
@@ -1164,9 +1425,7 @@ class ActionsMixin(WindowBase):
         self._run(lambda log: whitelist.check(), done)
 
     def _no_pick_fallback(self):
-        """Another engine may cope where no winws strategy did; otherwise offer a report."""
-        if self._zapret2_offer():
-            return  # set_zapret2 restarts the bypass itself
+        """Nothing worked: offer a report (the other engine is chosen in the settings)."""
         if self.settings.get("strategy"):
             self.start_runner()
         self._offer_failed_report()
@@ -1187,7 +1446,7 @@ class ActionsMixin(WindowBase):
                 self.notify(self.error)
                 self.refresh()
         from app import runner as runner_mod
-        out = runner_mod.last_output()
+        out = runner_mod.last_output(engine=self.engine)
         if out:
             self.log("вывод обхода:\n" + out)  # winws' own words go to the log/report
         if runner_mod.windivert_service_error(out):  # служба драйвера: чиним и повторяем запуск
@@ -1241,35 +1500,3 @@ class ActionsMixin(WindowBase):
                                 "Программа будет тихо стартовать в трее, и Discord/YouTube заработают сразу "
                                 "после включения компьютера.") == QMessageBox.StandardButton.Yes:
             self.cb["autostart"].setChecked(True)  # saves the setting and creates the task
-
-    def _offer_share(self):
-        lp = self.settings.get("last_pick", {})
-        if lp.get("shared") or self.settings.get("share_never") or not lp.get("total"):
-            return
-        box = QMessageBox(self)
-        box.setWindowTitle("Поделиться результатом")
-        box.setText("Подбор завершён. Отправить результат в общую базу?\n\n"
-                    "Другие пользователи вашего провайдера смогут настроиться за секунды. "
-                    "Отправляется только номер сети провайдера (AS) и найденная комбинация, "
-                    "без вашего IP. Откроется страница GitHub (нужен аккаунт).")
-        yes = box.addButton("Поделиться", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Не сейчас", QMessageBox.ButtonRole.RejectRole)
-        never = box.addButton("Больше не спрашивать", QMessageBox.ButtonRole.DestructiveRole)
-        box.exec()
-        if box.clickedButton() is never:
-            self.save(share_never=True)
-        elif box.clickedButton() is yes:
-            def done(url):
-                if url:
-                    import webbrowser
-                    webbrowser.open(url)
-                else:
-                    self.log("не удалось определить провайдера")
-            def make(log):
-                from app import __version__, sharedb
-                who = sharedb.isp()
-                if not who:
-                    return None
-                return sharedb.report_url(who[0], who[1], updater.current_version(), __version__,
-                                          self.settings.get("strategy", {}), lp["score"], lp["total"])
-            self._run(make, done)

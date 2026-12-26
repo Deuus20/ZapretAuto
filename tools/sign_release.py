@@ -13,6 +13,7 @@ import argparse
 import base64
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -40,9 +41,33 @@ def new_key(path: Path) -> None:
         raise SystemExit(f"{path} уже существует, старый ключ не перезаписываю")
     seed = os.urandom(32)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(base64.b64encode(seed).decode("ascii") + "\n", encoding="ascii")
-    if os.name == "nt":  # ключ не должен наследоваться другими процессами
-        os.system(f'icacls "{path}" /inheritance:r /grant:r "%USERNAME%:F" >nul')
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise SystemExit(f"{path} уже существует, старый ключ не перезаписываю") from None
+    os.close(fd)
+    try:
+        if os.name == "nt":
+            # Close the ACL before the seed is written: between write and icacls the key was readable by others.
+            # icacls is a system utility called by full path and without a shell: no cmd.exe expansion of the
+            # path or the user name, and a planted icacls.exe in PATH cannot run instead.
+            user = os.environ.get("USERNAME", "").strip()
+            if not user:
+                raise SystemExit("не удалось определить пользователя Windows для ACL ключа")
+            system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            icacls = str(Path(system_root) / "System32" / "icacls.exe")
+            try:
+                r = subprocess.run([icacls, str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+                                   capture_output=True, text=True, creationflags=0x08000000)
+            except OSError as e:
+                raise SystemExit(f"не удалось ограничить доступ к ключу {path}: {e}") from None
+            if r.returncode != 0:
+                raise SystemExit(f"не удалось ограничить доступ к ключу {path}: "
+                                 f"{(r.stderr or r.stdout).strip() or 'icacls вернул код ' + str(r.returncode)}")
+        path.write_text(base64.b64encode(seed).decode("ascii") + "\n", encoding="ascii")
+    except BaseException:
+        path.unlink(missing_ok=True)  # не оставлять пустой или полузащищённый файл ключа
+        raise
     public = ed25519.public_key(seed)
     kid = signing.key_id(public)
     print(f"ключ: {path}\nid:   {kid}\nдобавьте в app/signing.py:\n    KEYS = {{{kid!r}: {base64.b64encode(public).decode()!r}}}")

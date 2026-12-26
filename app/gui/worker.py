@@ -38,5 +38,4 @@ class Worker(QObject):
 class Bridge(QObject):
     log = Signal(str)
     games_changed = Signal()
-    update_checked = Signal(object, bool)
     app_checked = Signal(object, bool)

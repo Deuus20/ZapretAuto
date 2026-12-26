@@ -1,6 +1,7 @@
 """Слежение за играми: классификация процессов, адреса серверов."""
 import time
 
+import pytest
 from helpers import _close, _gui
 
 from app import gamewatch, paths, settings, sharedb, strategies
@@ -97,6 +98,91 @@ def test_gamewatch_ignores_web_ports_and_grace(tmp_path, monkeypatch):
         w._games["game.exe"]["active"] = False
         w._process([(1, "9.9.9.11", 443, 6)])                     # login talks only 443: still "running"
         assert w.games()["game.exe"]["active"]
+    finally:
+        w.stop()
+
+
+def test_per_game_profile_ports_limit_learned_servers(tmp_path, monkeypatch):
+    settings.save_settings(games_profiles={"g.exe": {"ports_udp": "27015"}})
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        path = r"D:\Games\steamapps\common\G\g.exe"
+        monkeypatch.setattr(w, "_proc", lambda pid: ("g.exe", path))
+        monkeypatch.setattr(w, "_pool", type("P", (), {
+            "submit": lambda *a, **k: None, "shutdown": lambda *a, **k: None})())
+        w._process([(1, "9.9.9.10", 27015, 17)])
+        w._process([(1, "9.9.9.11", 27016, 17)])
+        assert "9.9.9.10" in w._games["g.exe"]["ips"]
+        assert "9.9.9.11" not in w._games["g.exe"]["ips"]
+    finally:
+        w.stop()
+
+
+def test_per_game_web_exclusion_is_automatic_and_overridable(tmp_path, monkeypatch):
+    settings.save_settings(games_web_bypass=True)
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        w._games["g.exe"] = {"path": "x", "ips": set(), "seen": {}}
+        w._game_web["g.exe"] = {"4.4.4.0/24"}
+        w._capture = True
+        w._excluded = {"g.exe"}
+        assert "4.4.4.0/24" in w._render_web()  # игра вне обхода: её сайты тоже не трогаем
+        w._excluded = set()
+        w._profiles = gamewatch.clean_profiles({"g.exe": {"web_bypass": False}})
+        assert "4.4.4.0/24" in w._render_web()
+        w._profiles = gamewatch.clean_profiles({"g.exe": {"web_bypass": True}})
+        settings.save_settings(games_web_bypass=False)
+        assert "4.4.4.0/24" not in w._render_web()
+    finally:
+        w.stop()
+
+
+def test_per_game_domains_are_resolved_into_the_game(tmp_path, monkeypatch):
+    settings.save_settings(games_profiles={"g.exe": {"domains": ["srv.example.com"]}})
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        w._games["g.exe"] = {"path": "x", "ips": set(), "seen": {}}
+        monkeypatch.setattr(gamewatch.socket, "getaddrinfo",
+                            lambda *a, **k: [(2, 1, 6, "", ("5.5.5.5", 443))])
+        w._resolve_profile_domains()
+        assert "5.5.5.5" in w._games["g.exe"]["ips"]
+    finally:
+        w.stop()
+
+
+def test_gui_saves_validated_game_profile(tmp_path, monkeypatch):
+    app, w = _gui(tmp_path, monkeypatch)
+    try:
+        w.save_game_profile(["g.exe"], {"ports_tcp": "27015", "ports_udp": "",
+                                        "domains": ["srv.example.com"], "web_bypass": False})
+        p = settings.load_settings()["games_profiles"]["g.exe"]
+        assert p == {"ports_tcp": "27015", "ports_udp": "", "domains": ["srv.example.com"],
+                     "web_bypass": False}
+        with pytest.raises(ValueError):
+            w.save_game_profile(["g.exe"], {"ports_tcp": "99999"})
+        w.save_game_profile(["g.exe"], {"domains": []})
+        assert "g.exe" not in settings.load_settings()["games_profiles"]
+    finally:
+        _close(app, w)
+
+
+def test_refresh_lists_schedules_retry_instead_of_raising(tmp_path, monkeypatch):
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        monkeypatch.setattr(w, "_flush", lambda: (_ for _ in ()).throw(PermissionError("locked")))
+        w.refresh_lists()  # GUI-слот не должен получить traceback
+        assert w._pending_since is not None
+    finally:
+        w.stop()
+
+
+def test_persist_settings_survives_a_locked_file(tmp_path, monkeypatch):
+    w = gamewatch.GameWatcher(lambda: None, log=lambda m: None)
+    try:
+        monkeypatch.setattr(gamewatch, "save_settings",
+                            lambda **kw: (_ for _ in ()).throw(PermissionError("locked")))
+        w._persist_settings()
+        assert w._dirty is True  # run loop повторит запись
     finally:
         w.stop()
 

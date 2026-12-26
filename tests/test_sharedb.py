@@ -1,41 +1,11 @@
-"""Общие базы стратегий и игровых адресов."""
+"""Общая база игровых адресов и отчёты (диагностика)."""
 import json
 
 import pytest
-from helpers import _body, _games_mod, _merge_mod
+from helpers import _games_mod
 
 from app import gamewatch, logs, paths, settings, sharedb
 
-
-def test_merge_votes_and_validation():
-    m = _merge_mod()
-    db = m.merge({}, m.parse(_body()), "alice")
-    assert "choice" not in db["AS25513"]["1.10.3"]          # одного голоса для выбора провайдера мало
-    db = m.merge(db, m.parse(_body()), "alice")             # тот же автор второй голос не даёт
-    assert db["AS25513"]["1.10.3"]["votes"] == 1 and "choice" not in db["AS25513"]["1.10.3"]
-    db = m.merge(db, m.parse(_body()), "Bob")
-    e = db["AS25513"]["1.10.3"]
-    assert e["choice"]["base"] == "ALT12" and e["votes"] == 2
-    for bad in (_body(asn="AS1; rm"), _body(score=5), _body(choice={"base": "x$(y)", "picks": {}}), "no json"):
-        with pytest.raises(ValueError):
-            m.parse(bad)
-
-def test_one_author_cannot_fill_the_history():
-    m = _merge_mod()
-    db = {}
-    for i in range(12):  # много issue от одного аккаунта не должны накручивать голоса
-        db = m.merge(db, m.parse(_body(choice={"base": f"STRAT {i}", "picks": {}})), "spammer")
-    e = db["AS25513"]["1.10.3"]
-    assert len(e["reports"]) <= m.MAX_PER_AUTHOR and "choice" not in e and e["votes"] <= 1
-
-def test_legacy_reports_without_author_count_once():
-    """В старой базе у отчётов нет автора: это не повод считать их разными людьми."""
-    m = _merge_mod()
-    db = {"AS1": {"1.10.3": {"isp": "X", "reports": [
-        {"choice": {"base": "ALT12", "picks": {}}, "score": 20, "total": 25, "app": "1.0.8"},
-        {"choice": {"base": "ALT12", "picks": {}}, "score": 21, "total": 25, "app": "1.0.8"}]}}}
-    merged = m.merge(db, m.parse(_body(asn="AS1")))
-    assert merged["AS1"]["1.10.3"]["votes"] == 1 and "choice" not in merged["AS1"]["1.10.3"]
 
 def test_report_redacts_user_name():
     assert logs._redact(r"C:\Users\Ivan\AppData\x") == r"C:\Users\<user>\AppData\x"
@@ -60,29 +30,6 @@ def test_public_report_hides_ip_with_port():
     assert logs._redact_public("192.168.1.5:8080") == "192.168.1.5:8080"  # своя сеть остаётся
 
 
-def test_merge_report_handles_the_real_db():
-    """Настоящий strategies-db.json из репозитория должен приниматься и переживать слияние без потерь."""
-    m = _merge_mod()
-    db = json.loads((settings.paths.ROOT / "strategies-db.json").read_text(encoding="utf-8"))
-    assert isinstance(db, dict) and db, "база стратегий не должна быть пустой"
-    for asn, per_version in db.items():
-        assert asn.startswith("AS"), asn
-        for version, entry in per_version.items():
-            assert isinstance(entry.get("reports", []), list), (asn, version)
-    merged = m.merge(json.loads(json.dumps(db)), m.parse(_body(asn="AS64500")), "alice")
-    merged = m.merge(merged, m.parse(_body(asn="AS64500")), "bob")
-    assert merged["AS64500"]["1.10.3"]["choice"]["base"] == "ALT12"
-    assert "AS64500" not in db  # исходная база не меняется: слияние возвращает новое дерево
-
-def test_merge_ignores_old_app_reports():
-    m = _merge_mod()
-    db = m.merge({}, m.parse(_body(app="1.0.3")), "alice")
-    assert "choice" not in db["AS25513"]["1.10.3"]
-    modern = _body(app="1.0.8", choice={"base": "SIMPLE FAKE ALT", "picks": {}}, score=34, total=36)
-    db = m.merge(db, m.parse(modern), "alice")
-    db = m.merge(db, m.parse(modern), "bob")
-    assert db["AS25513"]["1.10.3"]["choice"]["base"] == "SIMPLE FAKE ALT"
-
 def test_games_db_needs_two_reporters():
     m = _games_mod()
     def body(g, w=()):
@@ -99,10 +46,36 @@ def test_games_db_needs_two_reporters():
     with pytest.raises(ValueError):
         m.parse(body({}, ["10.0.0.0/24"]))
 
+
 def test_games_report_url_fits():
     ips = [f"9.{a}.{b}.1" for a in range(10) for b in range(100)]
     url = sharedb.games_report_url("1.2.0", {"big.exe": ips, "small.exe": ["9.9.9.9"]}, ["3.164.206.0/24"])
     assert len(url) <= sharedb.MAX_URL and "small.exe" in url and "%5Bgames%5D" in url
+
+
+def test_games_db_schema_is_validated():
+    """Битые типы и приватные адреса из общего JSON не должны ломать загрузку или попадать в обход."""
+    assert sharedb.clean_games_db({"games": [], "web": []}) is None
+    assert sharedb.clean_games_db({"games": {}, "web": "x"}) is None
+    got = sharedb.clean_games_db({
+        "games": {"ok.exe": ["9.9.9.9", "10.0.0.1", "bad", 5, "9.9.9.9"],
+                  "../evil.exe": ["8.8.8.8"], "bad.exe": "9.9.9.9"},
+        "web": ["4.4.4.0/24", "10.1.1.0/24", "x", 5],
+    })
+    assert got == {"games": {"ok.exe": ["9.9.9.9"]}, "web": ["4.4.4.0/24"]}
+
+
+def test_broken_shared_games_db_falls_back_to_cache(tmp_path, monkeypatch):
+    from app import sharedb
+    settings.save_settings(games={}, games_schema=2)
+    monkeypatch.setattr(sharedb, "games_db", lambda: None)
+    cache = paths.DATA / "games-db.json"
+    cache.write_text(
+        json.dumps({"games": {"ok.exe": ["9.9.9.9"]}, "web": []}), encoding="utf-8")
+    assert gamewatch.GameWatcher._load_shared_db() == (False, {"games": {"ok.exe": ["9.9.9.9"]}, "web": []})
+    cache.write_text(json.dumps({"games": [], "web": []}), encoding="utf-8")
+    assert gamewatch.GameWatcher._load_shared_db() == (False, {})
+
 
 def test_issue_report_is_redacted_and_fits(tmp_path, monkeypatch):
     from urllib.parse import unquote
@@ -118,6 +91,7 @@ def test_issue_report_is_redacted_and_fits(tmp_path, monkeypatch):
     assert "Подмена DNS" in text and "BFE" not in text            # only problems from diagnostics
     assert "185.1.2." not in text and "<ip>" in text and "192.168.1.5" in text  # public IPs hidden, LAN kept
     assert "Danil" not in text and "01:00:" in text               # user name hidden; log tail included
+
 
 def test_shared_games_db_retried_when_offline_at_start(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "DATA", tmp_path)

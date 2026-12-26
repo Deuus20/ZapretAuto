@@ -1,9 +1,10 @@
 """Проверка DNS: пакеты, вердикты, подбор и применение (сеть и netsh подменяются)."""
 import struct
+import time
 
 import pytest
 
-from app import dns
+from app import diag, dns
 
 
 def _response(qid: int, name: str, ips: tuple[str, ...], flags: int = 0x8180) -> bytes:
@@ -60,7 +61,52 @@ def test_check_flags_forgery(monkeypatch):
                         lambda server, name, **k: (answers.get(name), 0.01) if name in answers else (None, None))
     r = dns.check("1.2.3.4", base)
     assert r["status"] == "forged" and r["forged"] == ["discord.com"]
+    answers.update({"www.youtube.com": {"2.2.2.2"}, "ya.ru": {"3.3.3.3"}})
     assert dns.check("1.2.3.4", {})["status"] == "ok"  # сравнивать не с чем: только скорость
+
+
+def test_partial_answers_are_not_working(monkeypatch):
+    """Ответила только часть доменов: резолвер не годится, хотя бы один ответ и был."""
+    answers = {"discord.com": {"1.1.1.1"}}
+    monkeypatch.setattr(dns, "udp_query",
+                        lambda server, name, **k: (answers.get(name), 0.01) if name in answers else (None, None))
+    r = dns.check("1.2.3.4", {})
+    assert r["status"] == "partial"
+    assert "не на все домены" in dns.describe({"name": "X", **r})
+
+
+def test_truncated_dns_packet_is_rejected():
+    packet, qid = dns.query_packet("discord.com")
+    resp = _response(qid, "discord.com", ("1.2.3.4",), flags=0x8380)  # TC=1, полный ответ не влез
+    assert dns.parse_answers(resp, qid) is None
+
+
+def test_baseline_does_not_wait_for_a_slow_doh(monkeypatch):
+    """Медленный Cloudflare не должен задерживать эталон, если Google уже ответил."""
+    import threading
+
+    ready = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(dns, "RESOLVERS", (
+        ("Slow", ("1.1.1.1",), "https://slow.example/dns-query"),
+        ("Fast", ("8.8.8.8",), "https://fast.example/dns-query"),
+    ))
+    answers = {n: {"1.2.3.4"} for n in dns.CHECK_DOMAINS}
+
+    def doh(url, name, **kw):
+        if "slow" in url:
+            ready.set()
+            release.wait(2)
+            return None
+        return answers[name]
+
+    monkeypatch.setattr(dns, "doh_query", doh)
+    started = time.perf_counter()
+    try:
+        got = dns.baseline()
+    finally:
+        release.set()
+    assert got == answers and time.perf_counter() - started < 1.0
 
 
 def test_check_does_not_call_geo_answers_forgery(monkeypatch):
@@ -102,14 +148,15 @@ def test_apply_sets_dns_and_verifies(monkeypatch):
     monkeypatch.setattr(dns, "current", lambda alias=None: list(state["current"]))
     def run(args, timeout=20):
         cmds.append(args)
-        if args[:5] == ["netsh", "interface", "ipv4", "set", "dnsservers"]:
+        if args[0] == diag.system_exe("netsh.exe") and args[1:5] == ["interface", "ipv4", "set", "dnsservers"]:
             state["current"] = [args[7].split("=", 1)[1]]
         return 0, ""
     monkeypatch.setattr("app.diag._run", run)
     ok, msg = dns.apply(["1.1.1.1", "1.0.0.1"])
     assert ok and "1.1.1.1" in msg
-    assert ["ipconfig", "/flushdns"] in cmds
-    add = [c for c in cmds if c[:5] == ["netsh", "interface", "ipv4", "add", "dnsservers"]]
+    assert [diag.system_exe("ipconfig.exe"), "/flushdns"] in cmds
+    add = [c for c in cmds if c[0] == diag.system_exe("netsh.exe")
+           and c[1:5] == ["interface", "ipv4", "add", "dnsservers"]]
     assert add and add[0][6] == "address=1.0.0.1"
 
 

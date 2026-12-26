@@ -78,4 +78,4 @@ def test_diagnostics_reports_tampered_files(tmp_path, monkeypatch):
     monkeypatch.setattr(diag, "_quic_disabled", lambda: True)
     rows = {r["label"]: r for r in diag.run_checks()}
     assert rows["Файлы обхода изменены"]["level"] == "err"
-    assert rows["Файлы обхода изменены"]["fix"] == "reinstall_vendor"
+    assert rows["Файлы обхода изменены"]["fix"] is None

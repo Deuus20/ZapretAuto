@@ -157,8 +157,12 @@ class InputRow(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 4, 8, 4)
         lay.setSpacing(12)
-        lay.addWidget(q(QLabel(title), objectName="rowTitle"), 1)
+        label = q(QLabel(title), objectName="rowTitle")
+        label.setBuddy(edit)  # скринридер и Alt+буква видят связь подписи с полем
+        lay.addWidget(label, 1)
         edit.setToolTip(text)
+        edit.setAccessibleName(title)
+        edit.setAccessibleDescription(text)
         edit.setFixedWidth(width)
         lay.addWidget(edit, 0, Qt.AlignmentFlag.AlignVCenter)
 def fit_combo(cb: QComboBox, rows: int = 12) -> QComboBox:

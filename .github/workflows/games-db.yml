@@ -4,8 +4,13 @@ on:
   issues:
     types: [opened]
 
+# Защищённый main напрямую не обновляем: отчёт превращается в ветку и PR, который
+# закрывает issue только после слияния. Нужны права на ветку, PR, комментарий и
+# явный запуск проверок (PR от GITHUB_TOKEN сам проверки не запускает).
 permissions:
   contents: write
+  pull-requests: write
+  actions: write
   issues: write
 
 concurrency:
@@ -17,34 +22,80 @@ jobs:
     if: startsWith(github.event.issue.title, '[games]')
     runs-on: ubuntu-latest
     steps:
-      # Токен в git-конфиге нужен: шаг Commit сам делает git push (здесь же и права на запись).
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.10"
       - name: Merge report
         id: merge
         env:
           ISSUE_BODY: ${{ github.event.issue.body }}
           REPORTER: ${{ github.event.issue.user.login }}
         run: |
-          if python scripts/merge_games.py; then echo "ok=1" >> "$GITHUB_OUTPUT"; else echo "ok=0" >> "$GITHUB_OUTPUT"; fi
-      - name: Commit
-        if: steps.merge.outputs.ok == '1'
-        run: |
-          git config user.name "games-db bot"
-          git config user.email "actions@users.noreply.github.com"
-          git add games-db.json
-          changed=$(git diff --cached --name-only | tr '\n' ' ')
-          # в коммит должен попасть ровно один файл: скрипт слияния не повод коммитить что-то ещё
-          # пустой diff, такой отчёт уже был: это не ошибка и не повод не закрывать issue
-          if [ -n "$changed" ] && [ "$changed" != "games-db.json " ]; then echo "unexpected staged files: $changed"; exit 1; fi
-          git diff --cached --quiet || (git commit -m "games-db: report #${{ github.event.issue.number }}" && git pull --rebase && git push)
-      - name: Close issue
-        if: always()  # даже если слияние упало, issue надо закрыть с объяснением
+          if python scripts/merge_games.py; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+            if git diff --quiet -- games-db.json; then
+              echo "changed=0" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=1" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Reject invalid report
+        if: steps.merge.outputs.ok != '1'
         env:
           GH_TOKEN: ${{ github.token }}
-          OK: ${{ steps.merge.outputs.ok }}
+          ISSUE: ${{ github.event.issue.number }}
         run: |
-          if [ "$OK" = "1" ]; then msg="Спасибо! Адреса добавлены. В общую базу попадают адреса, которые прислали хотя бы двое."; else msg="Отчёт не прошёл проверку и не добавлен."; fi
-          gh issue close ${{ github.event.issue.number }} -R ${{ github.repository }} -c "$msg"
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" -b \
+            "Отчёт не прошёл проверку и не добавлен в общую базу. Исправьте формат и отправьте новый."
+          gh issue close "$ISSUE" -R "$GITHUB_REPOSITORY"
+      - name: Report is already in the base
+        if: steps.merge.outputs.ok == '1' && steps.merge.outputs.changed != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" -b \
+            "Эти адреса уже есть в общей базе: изменений нет."
+          gh issue close "$ISSUE" -R "$GITHUB_REPOSITORY"
+      - name: Open a pull request
+        id: pr
+        if: steps.merge.outputs.ok == '1' && steps.merge.outputs.changed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          branch="games-db/issue-$ISSUE-$GITHUB_RUN_ID"
+          fail() {
+            gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" -b \
+              "Не удалось опубликовать PR или запустить проверки; отчёт не потерян, issue остаётся открытым. Подробности в журнале Actions." || true
+            exit 1
+          }
+          trap fail ERR
+          git config user.name "games-db bot"
+          git config user.email "actions@users.noreply.github.com"
+          git switch -c "$branch"
+          git add games-db.json
+          # В коммит должен попасть ровно один файл: merge_games.py не должен менять ничего ещё.
+          changed=$(git diff --cached --name-only | tr '\n' ' ')
+          if [ "$changed" != "games-db.json " ]; then
+            echo "unexpected staged files: $changed"
+            false
+          fi
+          git commit -m "games-db: report #$ISSUE"
+          git push origin "HEAD:refs/heads/$branch"
+          pr_url=$(gh pr create --base main --head "$branch" -R "$GITHUB_REPOSITORY" \
+            --title "games-db: report #$ISSUE" \
+            --body "Автоматически объединённые адреса из отчёта #$ISSUE. Closes #$ISSUE.")
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" -b \
+            "Отчёт прошёл проверку, создан PR: $pr_url. Issue закроется после слияния PR."
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          # PR, созданный GITHUB_TOKEN, не запускает pull_request-workflows сам: запускаем
+          # проверки явно. workflow_dispatch — исключение из этого правила GitHub.
+          gh workflow run tests.yml --ref "$branch" -R "$GITHUB_REPOSITORY"
+          echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"

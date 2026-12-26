@@ -1,6 +1,8 @@
-"""Update vendor/zapret from GitHub releases. Never touches paths.DATA."""
+"""Self-update of ZapretAuto only. Flowseal/zapret is fixed in the build and is never updated by the app."""
+import hmac
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -11,10 +13,10 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import paths, signing, vendorcheck
+from . import paths, signing
+from .diag import ps_env, system_exe
 from .netcache import get_json
 
-REPO = "Flowseal/zapret-discord-youtube"
 APP_REPO = "Deuus20/ZapretAuto"  # our releases with ZapretAuto-Setup.exe
 def app_raw_urls(name: str) -> list[str]:
     """Where a file from our repo's main branch can be read."""
@@ -34,16 +36,6 @@ def _stage(prefix: str) -> Path:
     base = paths.DATA / "tmp"
     base.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
-def _sha256(f: Path) -> str:
-    return signing.file_sha256(f)
-def latest_release() -> tuple[str, str, str | None]:
-    """(tag, zip url, sha256 from GitHub's asset digest or None)."""
-    j = get_json(f"https://api.github.com/repos/{REPO}/releases/latest")
-    for a in j.get("assets", []):
-        if a.get("name", "").lower().endswith(".zip"):
-            dig = a.get("digest") or ""
-            return j["tag_name"], a["browser_download_url"], dig[7:].lower() if dig.startswith("sha256:") else None
-    raise RuntimeError("no .zip asset in latest release")
 def _key(v: str):
     v = v.strip().lstrip("vV")
     m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", v)
@@ -56,11 +48,8 @@ def _key(v: str):
 def is_newer(a: str, b: str) -> bool:
     """True if version a is newer than b."""
     return _key(a) > _key(b)
-def _find_root(base: Path) -> Path | None:
-    for exe in base.rglob("winws.exe"):
-        if exe.parent.name.lower() == "bin":
-            return exe.parent.parent
-    return None
+
+
 MAX_DOWNLOAD = 200 * 1024 * 1024
 TAG_RE = re.compile(r"^v?\d+(\.\d+)*[a-z]?$", re.I)
 ALLOWED_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
@@ -99,71 +88,6 @@ def _safe_extract(z: zipfile.ZipFile, dest: Path) -> None:
         if root not in target.parents and target != root:
             raise RuntimeError(f"unsafe path in archive: {m.filename}")
     z.extractall(dest)
-def recover_vendor(vendor: Path = paths.VENDOR) -> None:
-    """Undo an update interrupted between renaming the old vendor dir and moving the new one in."""
-    old = vendor.with_name(vendor.name + ".old")
-    if old.exists() and not (vendor / "bin" / "winws.exe").exists():
-        if vendor.exists():
-            shutil.rmtree(vendor, ignore_errors=True)
-        old.rename(vendor)
-def update(log=print, before_replace=None, vendor: Path = paths.VENDOR, force=False, allow_unsigned=False) -> bool:
-    tag, url, digest = latest_release()
-    if not TAG_RE.match(tag):
-        raise RuntimeError(f"bad release tag: {tag!r}")
-    cur = current_version(vendor)
-    if not force and not is_newer(tag, cur):
-        log(f"zapret актуален ({cur})")
-        return False
-    log(f"обновляю zapret {cur} → {tag}")
-    vendor = Path(vendor)
-    td = _stage("zapret_")
-    try:
-        zpath = td / "release.zip"
-        log("скачиваю…")
-        _download(url, zpath, log)
-        # winws.exe и драйвер запускаются от администратора: непроверяемый архив не ставим.
-        # force снимает только проверку версии (переустановка того же выпуска), но не требование хэша.
-        if not digest and not allow_unsigned:
-            raise RuntimeError("в релизе zapret нет контрольной суммы (GitHub asset digest), файл не проверить, "
-                               "обновление отменено")
-        if digest and _sha256(zpath) != digest:
-            raise RuntimeError("контрольная сумма архива zapret не совпала")
-        ex = td / "x"
-        with zipfile.ZipFile(zpath) as z:
-            _safe_extract(z, ex)
-        root = _find_root(ex)
-        if root is None:
-            raise RuntimeError("bin/winws.exe not found in archive")
-        if not list(root.glob("general*.bat")) or not (root / "lists").is_dir():
-            raise RuntimeError("no general*.bat or lists/ in archive")
-        if before_replace:
-            before_replace()
-        old = vendor.with_name(vendor.name + ".old")
-        if old.exists():
-            shutil.rmtree(old)
-        had_old = vendor.exists()
-        if had_old:
-            vendor.rename(old)
-        try:
-            vendor.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(root), str(vendor))
-            (vendor / "VERSION").write_text(tag, encoding="utf-8")
-        except BaseException:
-            if vendor.exists():
-                shutil.rmtree(vendor, ignore_errors=True)
-            if had_old:
-                old.rename(vendor)
-            raise
-        if had_old:
-            shutil.rmtree(old, ignore_errors=True)
-        try:
-            vendorcheck.write_manifest(vendor)  # новый vendor, новый манифест целостности
-        except OSError as e:  # устаревший манифест даст ложное «файлы обхода изменены», скажем об этом
-            log(f"не удалось записать манифест целостности: {e}")
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
-    log(f"zapret обновлён до {tag}")
-    return True
 class AppRelease(NamedTuple):
     """Что публикует наш релиз: файл для скачивания и подписанный манифест, где записан его хэш. У старых
     релизов (до 2.2) манифеста нет, такой релиз виден в проверке, но обновиться на него нельзя."""
@@ -210,6 +134,11 @@ def app_update(log=print) -> bool:
         raise RuntimeError("в релизе нет подписанного манифеста, обновление не проверить")
     shutil.rmtree(paths.DATA / "tmp", ignore_errors=True)  # earlier updates' files
     d = _stage("app_")
+    # Имя ассета приходит из GitHub API и становится путём до проверки подписи: путь с ..\ или
+    # посторонним именем не должен выйти из staging-каталога.
+    if (Path(rel.name).name != rel.name or not re.fullmatch(r"[A-Za-z0-9._-]+", rel.name)
+            or not rel.name.lower().endswith((".exe", ".zip"))):
+        raise RuntimeError(f"недопустимое имя файла обновления: {rel.name[:80]!r}")
     f = d / rel.name
     log(f"скачиваю ZapretAuto {rel.tag}")
     _download(rel.url, f, log)
@@ -228,7 +157,8 @@ def app_update(log=print) -> bool:
         if root is None:
             raise RuntimeError("в архиве нет ZapretAuto.exe")
         log("архив проверен, обновляю портативную копию…")
-        subprocess.Popen(portable_swap_command(root, paths.ROOT, d), creationflags=0x08000000 | 0x00000008)
+        subprocess.Popen(portable_swap_command(root, paths.ROOT, d), creationflags=0x08000000 | 0x00000008,
+                         env=ps_env())  # system PSModulePath only: a planted module must not run elevated
         return True
     log("установщик проверен, запускаю обновление…")
     subprocess.Popen([str(f), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"],
@@ -246,40 +176,58 @@ def portable_swap_command(new: Path, root: Path, tmp: Path) -> list[str]:
         return "'" + str(p).replace("'", "''") + "'"
     old = root.with_name(root.name + ".update-old")
     marker = old / ".zapretauto-backup"
+    token_file = root / "data" / "portable-update.token"
+    token = secrets.token_hex(16)
     done = root / "update.done"
     err = root / "update.error.txt"
+    robocopy = "& " + q(system_exe("robocopy.exe"))  # not a PATH lookup inside the elevated PowerShell
     script = (f"Wait-Process -Id {os.getpid()} -Timeout 60 -ErrorAction SilentlyContinue; "
               f"if (Test-Path {q(old)}) {{ "
               f"if (-not (Test-Path {q(marker)})) {{ Set-Content -Path {q(err)} -Value 'backup folder is not ours'; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; exit 1 }}; "
               f"Remove-Item -Recurse -Force {q(old)} }}; "
               f"New-Item -ItemType Directory -Force {q(old)} | Out-Null; "
-              f"robocopy {q(root)} {q(old)} /E /IS /IT /XD data vendor /XF update.done update.error.txt "
+              f"{robocopy} {q(root)} {q(old)} /E /IS /IT /XD data vendor /XF update.done update.error.txt "
               f"/R:3 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"if ($LASTEXITCODE -ge 8) {{ Remove-Item -Recurse -Force {q(old)} -ErrorAction SilentlyContinue; "
               f"Set-Content -Path {q(err)} -Value 'backup failed'; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; exit 1 }}; "
+              f"New-Item -ItemType Directory -Force (Split-Path {q(token_file)}) | Out-Null; "
+              f"Set-Content -Path {q(token_file)} -Value '{token}' -NoNewline; "
               f"New-Item -ItemType File -Force {q(marker)} | Out-Null; "
+              f"Set-Content -Path {q(marker)} -Value '{token}' -NoNewline; "
               f"Remove-Item -Force {q(done)} -ErrorAction SilentlyContinue; "
-              f"robocopy {q(new)} {q(root)} /E /IS /IT /XD data vendor /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
+              f"{robocopy} {q(new)} {q(root)} /E /IS /IT /XD data vendor /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"if ($LASTEXITCODE -ge 8) {{ "
-              f"robocopy {q(old)} {q(root)} /E /IS /IT /XD data vendor /R:3 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
+              f"{robocopy} {q(old)} {q(root)} /E /IS /IT /XD data vendor /R:3 /W:2 /NFL /NDL /NJH /NJS | Out-Null; "
               f"Set-Content -Path {q(err)} -Value 'copy failed, rolled back' }} "
               f"else {{ New-Item -ItemType File -Force {q(done)} | Out-Null }}; "
               f"Start-Process -FilePath {q(root / 'ZapretAuto.exe')} -ArgumentList '--tray'; "
               f"Remove-Item -Recurse -Force {q(tmp)} -ErrorAction SilentlyContinue")
-    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script]
+    return [system_exe("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+            "-Command", script]
 def recover_portable(root: Path | None = None) -> bool:
     """Незавершённое портативное обновление: вернуть старые файлы из `<root>.update-old`.
 
     Чужие папки не трогаем: откат делаем только из копии с нашей меткой `.zapretauto-backup`."""
     root = Path(root) if root else Path(paths.ROOT)
     old = root.with_name(root.name + ".update-old")
-    if not old.is_dir() or not (old / ".zapretauto-backup").exists():
+    marker = old / ".zapretauto-backup"
+    token_file = root / "data" / "portable-update.token"
+    if not old.is_dir() or not marker.is_file():
+        return False
+    # Одной метки мало: любой может создать соседнюю папку. Метка должна совпадать с токеном,
+    # который прошлый запуск записал в data (её защищает ACL); иначе откат не запускаем.
+    try:
+        mark, token = marker.read_text(encoding="utf-8").strip(), token_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not mark or not token or not hmac.compare_digest(mark, token):
         return False
     done = root / "update.done"
     if done.exists() and (root / "ZapretAuto.exe").exists():  # обновление доехало: только убрать копию
         done.unlink(missing_ok=True)
+        token_file.unlink(missing_ok=True)
         shutil.rmtree(old, ignore_errors=True)
         return False
     for p in old.rglob("*"):  # копирование оборвалось: возвращаем программу как была
@@ -289,6 +237,7 @@ def recover_portable(root: Path | None = None) -> bool:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst)
     done.unlink(missing_ok=True)
+    token_file.unlink(missing_ok=True)
     shutil.rmtree(old, ignore_errors=True)
     return True
 APP_CHECK_ERROR = ""  # why the last app check failed, in words for the Updates section
@@ -308,13 +257,5 @@ def app_check_async(callback) -> None:
             callback(None, False)
         except Exception:
             APP_CHECK_ERROR = "нет связи с GitHub"
-            callback(None, False)
-    threading.Thread(target=work, daemon=True).start()
-def check_async(callback) -> None:
-    def work():
-        try:
-            tag, *_ = latest_release()
-            callback(tag, is_newer(tag, current_version()))
-        except Exception:
             callback(None, False)
     threading.Thread(target=work, daemon=True).start()

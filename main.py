@@ -73,13 +73,13 @@ def main() -> int:
         return 0
     try:
         from app import updater
-        updater.recover_vendor()  # finish/undo an interrupted zapret update
-        updater.recover_portable()  # and a portable app update that was cut off mid-copy
+        updater.recover_portable()  # a portable app update that was cut off mid-copy
     except Exception:  # noqa: BLE001
         pass
     from app import logs, settings, vendorcheck
     logs.setup()
     settings.first_run()  # fresh install: games watched, autostart on, full settings shown
+    settings.migrate()  # old settings: strategy -> strategy_zapret1, remove the old zapret2 mode
     try:
         bad = vendorcheck.ensure()  # bin/winws.exe и драйвер сверяются с манифестом: подмену видно в журнале
     except Exception as e:  # noqa: BLE001, занятый settings.json не должен мешать запуску
