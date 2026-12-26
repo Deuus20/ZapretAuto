@@ -247,6 +247,8 @@ class ActionsMixin(WindowBase):
         p = lists.user_list_paths()[key]
         try:
             text = p.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""  # на чистой установке файла ещё нет: это норма, не пугаем пользователя
         except (OSError, UnicodeDecodeError):
             self.log(f"список {p.name} не прочитан: файл занят или в другой кодировке")
             text = ""
