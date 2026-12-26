@@ -49,7 +49,20 @@ jobs:
           python -m venv .venv
           # runtime, строго по хэшам из lock; инструменты сборки, из dev (они в exe не попадают)
           .venv\Scripts\python -m pip install -q --require-hashes -r requirements-dev.lock
-          choco install innosetup --version=6.7.1 -y --no-progress
+          # Inno Setup ставится из официального неизменяемого GitHub-релиза с проверкой SHA256.
+          # Версия закреплена: local build.ps1 и release используют один и тот же компилятор.
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.3.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $setup
+          $innoHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          if ($innoHash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') {
+            throw "Inno Setup SHA256 mismatch: $innoHash"
+          }
+          $innoDir = Join-Path $env:RUNNER_TEMP 'inno-6.7.3'
+          $inno = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=$innoDir" -PassThru -Wait
+          if ($inno.ExitCode -ne 0) { throw "Inno Setup install failed: $($inno.ExitCode)" }
+          $iscc = Join-Path $innoDir 'ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after install: $iscc" }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build (tests + exe + installer)
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1

@@ -56,5 +56,5 @@ Compress-Archive -Path $pt -DestinationPath dist\ZapretAuto-portable.zip -Compre
 $h = (Get-FileHash dist\ZapretAuto-portable.zip -Algorithm SHA256).Hash.ToLower(); "$h  ZapretAuto-portable.zip" | Out-File -Encoding ascii dist\ZapretAuto-portable.zip.sha256
 Remove-Item dist\portable -Recurse -Force
 "portable: dist\ZapretAuto-portable.zip (+ .sha256)"
-$iscc = @("$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+$iscc = @($env:ISCC, "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if ($iscc) { Remove-Item dist\ZapretAuto-Setup.exe* -ErrorAction SilentlyContinue; & $iscc /Qp "/DAppVer=$ver" installer.iss; if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }; $h = (Get-FileHash dist\ZapretAuto-Setup.exe -Algorithm SHA256).Hash.ToLower(); "$h  ZapretAuto-Setup.exe" | Out-File -Encoding ascii dist\ZapretAuto-Setup.exe.sha256; "installer: dist\ZapretAuto-Setup.exe (+ .sha256)" } else { "Inno Setup not found, skipping installer" }
