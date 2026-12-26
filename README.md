@@ -173,7 +173,7 @@ python -m venv .venv
 .venv\Scripts\ruff check main.py app scripts tools tests   # стиль и импорты
 .venv\Scripts\python -m piptools compile --generate-hashes --output-file=requirements.lock requirements.txt
 .venv\Scripts\python -m piptools compile --generate-hashes --allow-unsafe --constraint requirements.lock --output-file=requirements-dev.lock requirements-dev.txt
-powershell -File build.ps1                   # тесты, exe и установщик (нужен Inno Setup 6)
+powershell -File build.ps1                   # тесты, exe и установщик (нужен Inno Setup 6.7.3)
 ```
 
 Устройство кода описано в [AGENTS.md](AGENTS.md). Данные пользователя хранятся в `data\` рядом с exe,

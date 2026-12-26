@@ -69,6 +69,16 @@ def test_release_is_split_into_build_and_publish():
     assert d["permissions"] == {"contents": "read"}  # запись, только у publish
 
 
+def test_release_pins_inno_setup_installer_by_sha256():
+    text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    # сборка не должна зависеть от того, какой Inno Setup оказался на раннере
+    assert "choco install innosetup" not in text
+    assert "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe" in text
+    assert "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732" in text
+    assert "Get-FileHash $setup -Algorithm SHA256" in text
+    assert "ISCC=" in text
+
+
 def test_codeql_init_and_analyze_use_one_version():
     """Dependabot приносит init и analyze отдельными PR, но CodeQL требует одну версию на все шаги."""
     text = (ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
